@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Text;
 using System.Threading;
@@ -12,13 +12,82 @@ using AgentCore.Editor.Utils;
 namespace AgentCore.Editor.Core.Compression
 {
     /// <summary>
-    /// 对话历史压缩器 — 当上下文接近窗口限制时，将旧对话段落摘要化。
+    /// 对话压缩操作的结果状态。
+    /// </summary>
+    public enum ConversationCompressionStatus
+    {
+        Compressed,
+        NotEnoughMessages,
+        NotInitialized,
+        Busy,
+        EmptySummary,
+        Cancelled,
+        Error
+    }
+
+    /// <summary>
+    /// 单次对话压缩的结果摘要（供手动一键压缩与 <c>/compact</c> 向 UI 汇报节省量或跳过/失败原因）。
+    /// </summary>
+    public sealed class ConversationCompressionResult
+    {
+        public bool Compressed { get; set; }
+        public ConversationCompressionStatus Status { get; set; }
+        public int RemovedMessageCount { get; set; }
+        public int OriginalTokens { get; set; }
+        public int SummaryTokens { get; set; }
+        public int PreviousTotalTokens { get; set; }
+        public int NewTotalTokens { get; set; }
+        public int TokensSaved { get; set; }
+        public string Reason { get; set; }
+
+        public static ConversationCompressionResult Succeeded(
+            int removedMessageCount,
+            int originalTokens,
+            int summaryTokens,
+            int previousTotalTokens,
+            int newTotalTokens)
+        {
+            return new ConversationCompressionResult
+            {
+                Compressed = true,
+                Status = ConversationCompressionStatus.Compressed,
+                RemovedMessageCount = removedMessageCount,
+                OriginalTokens = originalTokens,
+                SummaryTokens = summaryTokens,
+                PreviousTotalTokens = previousTotalTokens,
+                NewTotalTokens = newTotalTokens,
+                TokensSaved = Math.Max(0, previousTotalTokens - newTotalTokens),
+                Reason = null
+            };
+        }
+
+        public static ConversationCompressionResult NotCompressed(
+            ConversationCompressionStatus status,
+            string reason,
+            int currentTokens = 0)
+        {
+            return new ConversationCompressionResult
+            {
+                Compressed = false,
+                Status = status,
+                RemovedMessageCount = 0,
+                OriginalTokens = 0,
+                SummaryTokens = 0,
+                PreviousTotalTokens = currentTokens,
+                NewTotalTokens = currentTokens,
+                TokensSaved = 0,
+                Reason = reason
+            };
+        }
+    }
+
+    /// <summary>
+    /// 对话历史压缩器 — 当上下文接近窗口限制或用户主动触发压缩时，将旧对话段落摘要化。
     /// <para>
     /// 工作流程：
     /// <list type="number">
-    ///   <item>计算当前对话的 token 使用率</item>
-    ///   <item>如果使用率超过触发阈值（默认 70%），启动压缩</item>
-    ///   <item>选择最旧的 N 条消息（保留 system prompt 和最近 K 轮不压缩）</item>
+    ///   <item>自动路径检查当前对话的 token 使用率是否超过触发阈值（默认 70%）；手动路径跳过阈值限制</item>
+    ///   <item>选择最旧的 N 条消息（保留 system prompt、静态运行时上下文和最近 K 轮不压缩）</item>
     ///   <item>调用压缩 LLM 生成摘要</item>
     ///   <item>用摘要消息替换原始消息段</item>
     ///   <item>如果压缩失败，不修改消息列表（由 ContextWindowManager.TrimToFit 兜底）</item>
@@ -60,6 +129,14 @@ namespace AgentCore.Editor.Core.Compression
         }
 
         /// <summary>
+        /// 检查消息历史中是否存在可压缩的旧对话段落。
+        /// </summary>
+        public bool CanCompress(List<ChatMessage> messages)
+        {
+            return messages != null && DetermineCompressRange(messages).count > 0;
+        }
+
+        /// <summary>
         /// 检查并执行对话压缩（如果需要）。
         /// <para>
         /// 此方法直接修改传入的消息列表（in-place）。
@@ -72,7 +149,7 @@ namespace AgentCore.Editor.Core.Compression
         /// <returns>是否执行了压缩</returns>
         public async Task<bool> CompressIfNeededAsync(List<ChatMessage> messages, int maxContextTokens, CancellationToken ct)
         {
-            if (messages == null || messages.Count == 0)
+            if (messages == null || messages.Count == 0 || maxContextTokens <= 0)
             {
                 return false;
             }
@@ -99,12 +176,53 @@ namespace AgentCore.Editor.Core.Compression
                       $"{settings.conversationCompressionTrigger:P0} ({currentTokens}/{maxContextTokens} tokens). " +
                       $"Starting conversation compression...");
 
+            var result = await CompressRangeCoreAsync(messages, currentTokens, isManual: false, ct);
+            return result.Compressed;
+        }
+
+        /// <summary>
+        /// 强制执行一次对话压缩（供用户主动点击一键压缩或输入 <c>/compact</c> 调用）。
+        /// <para>
+        /// 不受自动触发阈值（70%）或自动压缩开关限制；只要 <see cref="CanCompress"/> 为 true 即尝试摘要化旧消息。
+        /// </para>
+        /// </summary>
+        /// <param name="messages">LLM 消息历史（会被直接修改）</param>
+        /// <param name="ct">取消令牌</param>
+        /// <returns>包含压缩统计或跳过/失败原因的结构化结果</returns>
+        public async Task<ConversationCompressionResult> ForceCompressAsync(List<ChatMessage> messages, CancellationToken ct = default)
+        {
+            if (messages == null || messages.Count == 0)
+            {
+                return ConversationCompressionResult.NotCompressed(
+                    ConversationCompressionStatus.NotEnoughMessages,
+                    "No messages available to compress.");
+            }
+
+            int currentTokens = TokenCounter.EstimateConversationTokens(messages);
+            AgentCore.Editor.Utils.AgentCoreLog.Info(
+                $"[AgentCore] Manual conversation compression requested ({currentTokens} tokens, {messages.Count} messages).");
+
+            return await CompressRangeCoreAsync(messages, currentTokens, isManual: true, ct);
+        }
+
+        /// <summary>
+        /// 自动与手动压缩共享的核心范围选择、LLM 摘要、原地替换与指标记录逻辑。
+        /// </summary>
+        private async Task<ConversationCompressionResult> CompressRangeCoreAsync(
+            List<ChatMessage> messages,
+            int currentTokens,
+            bool isManual,
+            CancellationToken ct)
+        {
             // 确定可压缩的消息范围
             var compressRange = DetermineCompressRange(messages);
             if (compressRange.count <= 0)
             {
                 AgentCore.Editor.Utils.AgentCoreLog.Info("[AgentCore] No messages eligible for compression (all are recent or protected).");
-                return false;
+                return ConversationCompressionResult.NotCompressed(
+                    ConversationCompressionStatus.NotEnoughMessages,
+                    "Not enough older messages to compress (recent messages are preserved).",
+                    currentTokens);
             }
 
             // 尝试 LLM 压缩
@@ -112,6 +230,8 @@ namespace AgentCore.Editor.Core.Compression
             {
                 string summary = await CompressMessagesWithLLMAsync(
                     messages, compressRange.startIndex, compressRange.count, ct);
+
+                ct.ThrowIfCancellationRequested();
 
                 if (!string.IsNullOrEmpty(summary))
                 {
@@ -129,12 +249,22 @@ namespace AgentCore.Editor.Core.Compression
                     _metrics.RecordConversationCompression(originalTokens, summaryTokens, compressRange.count);
 
                     int newTotalTokens = TokenCounter.EstimateConversationTokens(messages);
-                    AgentCore.Editor.Utils.AgentCoreLog.Info($"[AgentCore] Conversation compressed: removed {compressRange.count} messages, " +
+                    AgentCore.Editor.Utils.AgentCoreLog.Info($"[AgentCore] Conversation compressed{(isManual ? " (manual)" : "")}: removed {compressRange.count} messages, " +
                               $"{originalTokens} → {summaryTokens} tokens (summary). " +
                               $"Total context: {currentTokens} → {newTotalTokens} tokens.");
 
-                    return true;
+                    return ConversationCompressionResult.Succeeded(
+                        compressRange.count,
+                        originalTokens,
+                        summaryTokens,
+                        currentTokens,
+                        newTotalTokens);
                 }
+
+                return ConversationCompressionResult.NotCompressed(
+                    ConversationCompressionStatus.EmptySummary,
+                    "Compression model returned an empty summary.",
+                    currentTokens);
             }
             catch (OperationCanceledException)
             {
@@ -143,11 +273,13 @@ namespace AgentCore.Editor.Core.Compression
             catch (Exception ex)
             {
                 AgentCoreLog.Warning($"[AgentCore] Conversation compression failed: {ex.Message}. " +
-                                 "ContextWindowManager.TrimToFit will handle overflow.");
+                                 (isManual ? "Message history kept unchanged." : "ContextWindowManager.TrimToFit will handle overflow."));
                 _metrics.RecordConversationCompressionFailure();
+                return ConversationCompressionResult.NotCompressed(
+                    ConversationCompressionStatus.Error,
+                    ex.Message,
+                    currentTokens);
             }
-
-            return false;
         }
 
         /// <summary>
@@ -289,9 +421,21 @@ namespace AgentCore.Editor.Core.Compression
             // 压缩请求 = system prompt + user(conversationText)
             // 预留 reasoning 预算 + content 预算后，剩余空间才是 conversationText 的上限
             var settings = AgentCoreSettings.instance;
-            int modelMaxTokens = ContextWindowManager.GetModelMaxTokens(ActiveModelConfig.ModelName);
+            int modelMaxTokens;
+            int effectiveMaxTokens;
+            try
+            {
+                modelMaxTokens = ContextWindowManager.GetModelMaxTokens(ActiveModelConfig.ModelName);
+                effectiveMaxTokens = settings.GetEffectiveMaxTokens(CompressionLLMClientFactory.CompressionMaxTokens);
+            }
+            catch (InvalidOperationException)
+            {
+                // Fallback for isolated test hosts or before an active provider profile is configured.
+                modelMaxTokens = ContextWindowManager.GetModelMaxTokens(null);
+                effectiveMaxTokens = CompressionLLMClientFactory.CompressionMaxTokens;
+            }
             int compressionBudget = modelMaxTokens
-                - settings.GetEffectiveMaxTokens(CompressionLLMClientFactory.CompressionMaxTokens)
+                - effectiveMaxTokens
                 - TokenCounter.EstimateTokens(CompressionPrompts.ConversationCompressionSystem)
                 - 200; // 安全边际
 
@@ -300,7 +444,7 @@ namespace AgentCore.Editor.Core.Compression
                 // 模型上下文太小，无法安全压缩
                 AgentCore.Editor.Utils.AgentCoreLog.Warning(
                     $"[AgentCore] Compression budget insufficient (modelMax={modelMaxTokens}, " +
-                    $"effective={settings.GetEffectiveMaxTokens(CompressionLLMClientFactory.CompressionMaxTokens)}). " +
+                    $"effective={effectiveMaxTokens}). " +
                     "Skipping LLM compression, falling back to TrimToFit.");
                 return null;
             }

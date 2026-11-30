@@ -12,19 +12,22 @@ namespace AgentCore.Editor.UI.Components
 {
     /// <summary>
     /// Context usage visualization panel.
-    /// Displays token usage, compression statistics, budget allocation, and persistent LLM usage across time windows.
+    /// Displays token usage, compression statistics, budget allocation, persistent LLM usage across time windows,
+    /// reliability indicators (estimated calls &amp; degraded persistence warnings), and one-click context compaction.
     /// </summary>
     /// <remarks>
     /// v1.9.0+: 所有可见文本走 L10n. 订阅 <see cref="LanguageManager.LanguageChanged"/>,
     /// 语言切换时用最近一次的 budget 重绘 (标签 + 数值一起刷新).
     /// v1.23.0+: 支持 Session / 1d / 7d / 30d / 90d 周期切换与折叠状态持久化（EditorPrefs），
     /// 并订阅 <see cref="UsageLedger.OnChanged"/> 在清空历史、重置会话、切换会话与重载后实时刷新。
+    /// v1.24.0+: 增加估算用量（≈）标识与持久化降级提示条，以及顶部/内容区一键压缩上下文按钮与结果反馈。
     /// </remarks>
     public class ContextUsagePanel : VisualElement
     {
-        #region EditorPrefs Keys
+        #region Constants & EditorPrefs Keys
         internal const string SelectedWindowPrefKey = "AgentCore.ContextUsage.SelectedWindow";
         internal const string CollapsedPrefKey = "AgentCore.ContextUsage.Collapsed";
+        internal const float HighUsageCompactWarnThreshold = 0.65f;
 
         private static readonly UsageWindow[] PeriodWindows =
         {
@@ -51,6 +54,19 @@ namespace AgentCore.Editor.UI.Components
         private const string PeriodButtonsClassName = "context-usage-panel__period-buttons";
         private const string PeriodButtonClassName = "context-usage-panel__period-btn";
         private const string PeriodButtonActiveClassName = "context-usage-panel__period-btn--active";
+        private const string PersistenceWarningClassName = "context-usage-panel__persistence-warning";
+        private const string CompactHeaderButtonClassName = "context-usage-panel__compact-header-btn";
+        private const string CompactRowClassName = "context-usage-panel__compact-row";
+        private const string CompactButtonClassName = "context-usage-panel__compact-btn";
+        internal const string CompactWarnClassName = "context-usage-panel__compact-btn--warn";
+        private const string CompactHintClassName = "context-usage-panel__compact-hint";
+        private const string CompactFeedbackClassName = "context-usage-panel__compact-feedback";
+        private const string CompactFeedbackErrorClassName = "context-usage-panel__compact-feedback--error";
+        #endregion
+
+        #region Events
+        /// <summary>Raised when the user clicks either the header or content one-click context compaction button.</summary>
+        public event Action CompactRequested;
         #endregion
 
         #region UI Elements
@@ -68,12 +84,18 @@ namespace AgentCore.Editor.UI.Components
         private readonly Label _compressionBadgeLabel;
         private readonly VisualElement _compressionBadge;
         private readonly Label _headerUsageLabel;     // v1.17.0: 折叠时也可见的缓存命中 / 费用摘要
+        private readonly Button _headerCompactButton; // v1.24.0: 头部右侧一键压缩胶囊
         private readonly Label _periodRowLabel;
         private readonly Dictionary<UsageWindow, Button> _periodButtons = new Dictionary<UsageWindow, Button>();
         private readonly Label _llmUsageRowLabel;
         private readonly Label _llmUsageValueLabel;
         private readonly Label _lastCallRowLabel;
         private readonly Label _lastCallValueLabel;
+        private readonly VisualElement _persistenceWarningBanner;
+        private readonly Label _persistenceWarningLabel;
+        private readonly Button _contentCompactButton;
+        private readonly Label _compactHintLabel;
+        private readonly Label _compactFeedbackLabel;
         private bool _usageRefreshQueued;
         #endregion
 
@@ -83,6 +105,9 @@ namespace AgentCore.Editor.UI.Components
         private Core.ContextBudgetInfo _currentBudget;
         private readonly string _selectedWindowPrefKey;
         private readonly string _collapsedPrefKey;
+        private bool _canCompact;
+        private bool _isCompressing;
+        private string _compactDisabledTooltip;
         #endregion
 
         #region Factory
@@ -114,7 +139,7 @@ namespace AgentCore.Editor.UI.Components
             // Header (整个 header 都可点击展开/收起,cursor + hover 由 USS 定义)
             _header = new VisualElement();
             _header.AddToClassList(HeaderClassName);
-            _header.RegisterCallback<ClickEvent>(_ => ToggleCollapse());
+            _header.RegisterCallback<ClickEvent>(OnHeaderClick);
 
             _headerLabel = new Label(Loc.Tr("contextUsage.header", "上下文使用情况"));
             _header.Add(_headerLabel);
@@ -126,12 +151,26 @@ namespace AgentCore.Editor.UI.Components
             _headerUsageLabel.style.marginRight = 6;
             _header.Add(_headerUsageLabel);
 
+            // v1.24.0: 头部右侧一键压缩胶囊（位于 _headerUsageLabel 与 _toggleIndicator 之间）
+            _headerCompactButton = new Button(OnCompactButtonClicked);
+            _headerCompactButton.name = "context-usage-compact-header-btn";
+            _headerCompactButton.AddToClassList(CompactHeaderButtonClassName);
+            _headerCompactButton.RegisterCallback<ClickEvent>(evt => evt.StopPropagation());
+            _header.Add(_headerCompactButton);
+
             // 展开/收起指示符 (只是视觉指示,不再是可独立点击的 Button)
             _toggleIndicator = new Label("v");
             _toggleIndicator.AddToClassList("context-usage-panel__toggle-indicator");
             _header.Add(_toggleIndicator);
 
             Add(_header);
+
+            // Inline compaction feedback banner (sibling of _content so feedback stays visible even when collapsed)
+            _compactFeedbackLabel = new Label();
+            _compactFeedbackLabel.name = "context-usage-compact-feedback";
+            _compactFeedbackLabel.AddToClassList(CompactFeedbackClassName);
+            _compactFeedbackLabel.style.display = DisplayStyle.None;
+            Add(_compactFeedbackLabel);
 
             // Content
             _content = new VisualElement();
@@ -187,6 +226,32 @@ namespace AgentCore.Editor.UI.Components
             _content.Add(CreateStatsRow(out _llmUsageRowLabel, out _llmUsageValueLabel));
             _content.Add(CreateStatsRow(out _lastCallRowLabel, out _lastCallValueLabel));
 
+            // v1.24.0: 持久化降级提示条（默认隐藏，仅在 UsageLedger.PersistenceDegraded == true 时显示）
+            _persistenceWarningBanner = new VisualElement();
+            _persistenceWarningBanner.name = "context-usage-persistence-warning";
+            _persistenceWarningBanner.AddToClassList(PersistenceWarningClassName);
+            _persistenceWarningLabel = new Label();
+            _persistenceWarningBanner.Add(_persistenceWarningLabel);
+            _persistenceWarningBanner.style.display = DisplayStyle.None;
+            _content.Add(_persistenceWarningBanner);
+
+            // v1.24.0: 一键压缩上下文操作行与内联结果反馈
+            var compactRow = new VisualElement();
+            compactRow.AddToClassList(CompactRowClassName);
+
+            _contentCompactButton = new Button(OnCompactButtonClicked);
+            _contentCompactButton.name = "context-usage-compact-btn";
+            _contentCompactButton.AddToClassList(CompactButtonClassName);
+            compactRow.Add(_contentCompactButton);
+
+            _compactHintLabel = new Label();
+            _compactHintLabel.name = "context-usage-compact-hint";
+            _compactHintLabel.AddToClassList(CompactHintClassName);
+            compactRow.Add(_compactHintLabel);
+
+            _content.Add(compactRow);
+
+
             // Compression badge
             _compressionBadge = new VisualElement();
             _compressionBadge.AddToClassList(CompressionBadgeClassName);
@@ -202,8 +267,9 @@ namespace AgentCore.Editor.UI.Components
             UpdatePeriodButtonLabels();
             UpdatePeriodButtonSelection();
 
-            // Initialize with empty data
+            // Initialize with empty data & default disabled compact state until ChatWindow wires AgentLoop
             UpdateDisplay(new Core.ContextBudgetInfo());
+            SetCompactState(canCompact: false, isCompressing: false);
             RenderUsage();
 
             SetCollapsed(LoadCollapsedState(_collapsedPrefKey), persist: false);
@@ -234,10 +300,19 @@ namespace AgentCore.Editor.UI.Components
         public bool IsCollapsed => _isCollapsed;
 
         internal string HeaderUsageText => _headerUsageLabel.text;
+        internal string HeaderUsageTooltip => _headerUsageLabel.tooltip;
         internal string LlmUsageRowLabelText => _llmUsageRowLabel.text;
         internal string LlmUsageValueText => _llmUsageValueLabel.text;
+        internal string LlmUsageTooltip => _llmUsageValueLabel.tooltip;
         internal string SecondaryRowLabelText => _lastCallRowLabel.text;
         internal string SecondaryValueText => _lastCallValueLabel.text;
+        internal Button HeaderCompactButton => _headerCompactButton;
+        internal Button ContentCompactButton => _contentCompactButton;
+        internal VisualElement PersistenceWarningBanner => _persistenceWarningBanner;
+        internal Label PersistenceWarningLabel => _persistenceWarningLabel;
+        internal Label CompactFeedbackLabel => _compactFeedbackLabel;
+        internal bool IsCompressingState => _isCompressing;
+        internal bool CanCompactState => _canCompact;
         #endregion
 
         #region Persistence Helpers
@@ -279,12 +354,61 @@ namespace AgentCore.Editor.UI.Components
 
         #region Public Methods
         /// <summary>
-        /// Updates the panel with new budget information.
+        /// Updates the panel with new budget information without clobbering active compressing state.
         /// </summary>
         public void UpdateDisplay(Core.ContextBudgetInfo budget)
         {
             _currentBudget = budget;
             RenderCurrent();
+            UpdateCompactControls();
+        }
+
+        /// <summary>
+        /// Updates the enabled/busy state and tooltips of the one-click context compaction controls.
+        /// </summary>
+        public void SetCompactState(bool canCompact, bool isCompressing, string disabledTooltip = null)
+        {
+            _canCompact = canCompact;
+            _isCompressing = isCompressing;
+            _compactDisabledTooltip = disabledTooltip;
+            UpdateCompactControls();
+        }
+
+        /// <summary>
+        /// Displays (or clears when null/empty) the inline compaction feedback banner inside the panel content.
+        /// </summary>
+        public void ShowCompactFeedback(string message, bool isError = false)
+        {
+            if (string.IsNullOrWhiteSpace(message))
+            {
+                _compactFeedbackLabel.text = string.Empty;
+                _compactFeedbackLabel.RemoveFromClassList(CompactFeedbackErrorClassName);
+                _compactFeedbackLabel.style.display = DisplayStyle.None;
+                return;
+            }
+
+            _compactFeedbackLabel.text = message;
+            if (isError)
+            {
+                _compactFeedbackLabel.AddToClassList(CompactFeedbackErrorClassName);
+            }
+            else
+            {
+                _compactFeedbackLabel.RemoveFromClassList(CompactFeedbackErrorClassName);
+            }
+            _compactFeedbackLabel.style.display = DisplayStyle.Flex;
+        }
+
+        /// <summary>
+        /// Refreshes all localized labels while preserving active compact/compressing state.
+        /// </summary>
+        public void RefreshL10n()
+        {
+            _headerLabel.text = Loc.Tr("contextUsage.header", "上下文使用情况");
+            UpdatePeriodButtonLabels();
+            RenderCurrent();
+            RenderUsage();
+            UpdateCompactControls();
         }
 
         /// <summary>
@@ -338,22 +462,59 @@ namespace AgentCore.Editor.UI.Components
             RenderUsage();
         }
 
-        /// <summary>Forces an immediate synchronous refresh of usage labels (useful in tests).</summary>
+        /// <summary>Forces an immediate synchronous refresh of usage labels and warning banner (useful in tests).</summary>
         internal void RefreshUsageNow()
         {
             RenderUsage();
+        }
+
+        /// <summary>
+        /// EditMode test helper that mirrors UI Toolkit header/compact-button click routing without requiring an EditorWindow GUI panel.
+        /// Returns <c>true</c> if the header toggled collapse, or <c>false</c> if the click belonged to the compact button.
+        /// </summary>
+        internal bool DispatchHeaderClickForTest(VisualElement target)
+        {
+            if (IsFromHeaderCompactButton(target))
+            {
+                if (_headerCompactButton.enabledSelf)
+                {
+                    OnCompactButtonClicked();
+                }
+                return false;
+            }
+
+            ToggleCollapse();
+            return true;
         }
         #endregion
 
         #region Private Methods
 
-        private void OnLanguageChanged(string _)
+        private void OnHeaderClick(ClickEvent evt)
         {
-            _headerLabel.text = Loc.Tr("contextUsage.header", "上下文使用情况");
-            UpdatePeriodButtonLabels();
-            RenderCurrent();
-            RenderUsage();
+            if (IsFromHeaderCompactButton(evt?.target as VisualElement))
+                return;
+
+            ToggleCollapse();
         }
+
+        private bool IsFromHeaderCompactButton(VisualElement target)
+        {
+            if (target == null || _headerCompactButton == null)
+                return false;
+
+            return target == _headerCompactButton || _headerCompactButton.Contains(target);
+        }
+
+        private void OnCompactButtonClicked()
+        {
+            if (_isCompressing || !_canCompact)
+                return;
+
+            CompactRequested?.Invoke();
+        }
+
+        private void OnLanguageChanged(string _) => RefreshL10n();
 
         /// <summary>
         /// v1.17.0: UsageLedger 事件可能来自后台线程（HTTP 回调），合并后切回主线程刷新。
@@ -371,6 +532,63 @@ namespace AgentCore.Editor.UI.Components
                 _usageRefreshQueued = false;
                 RenderUsage();
             };
+        }
+
+        private void UpdateCompactControls()
+        {
+            var highUsage = Mathf.Clamp01(_currentBudget.UsagePercentage) >= HighUsageCompactWarnThreshold;
+            var interactive = _canCompact && !_isCompressing;
+
+            _headerCompactButton.SetEnabled(interactive);
+            _contentCompactButton.SetEnabled(interactive);
+
+            if (_isCompressing)
+            {
+                _headerCompactButton.text = Loc.Tr("contextUsage.compact.compressingShort", "压缩中...");
+                _contentCompactButton.text = Loc.Tr("contextUsage.compact.compressing", "正在压缩上下文...");
+                _headerCompactButton.RemoveFromClassList(CompactWarnClassName);
+                _contentCompactButton.RemoveFromClassList(CompactWarnClassName);
+            }
+            else if (highUsage)
+            {
+                _headerCompactButton.text = Loc.Tr("contextUsage.compact.headerWarn", "建议压缩");
+                _contentCompactButton.text = Loc.Tr("contextUsage.compact.button", "立即压缩上下文");
+                _headerCompactButton.AddToClassList(CompactWarnClassName);
+                _contentCompactButton.AddToClassList(CompactWarnClassName);
+            }
+            else
+            {
+                _headerCompactButton.text = Loc.Tr("contextUsage.compact.header", "压缩");
+                _contentCompactButton.text = Loc.Tr("contextUsage.compact.button", "立即压缩上下文");
+                _headerCompactButton.RemoveFromClassList(CompactWarnClassName);
+                _contentCompactButton.RemoveFromClassList(CompactWarnClassName);
+            }
+
+            string tooltip;
+            if (_isCompressing)
+            {
+                tooltip = Loc.Tr("contextUsage.compact.compressing", "正在压缩上下文...");
+            }
+            else if (!_canCompact)
+            {
+                tooltip = !string.IsNullOrWhiteSpace(_compactDisabledTooltip)
+                    ? _compactDisabledTooltip
+                    : Loc.Tr("contextUsage.compact.disabledNotEnough", "当前历史消息较少，暂无需压缩。");
+            }
+            else if (highUsage)
+            {
+                tooltip = Loc.Tr("contextUsage.compact.tooltipWarn", "上下文占用较高，建议立即压缩较早对话。");
+            }
+            else
+            {
+                tooltip = Loc.Tr("contextUsage.compact.tooltipReady", "立即将较早对话总结，释放上下文额度。");
+            }
+
+            _headerCompactButton.tooltip = tooltip;
+            _contentCompactButton.tooltip = tooltip;
+            _compactHintLabel.text = Loc.Tr(
+                "contextUsage.compact.hint",
+                "将较早对话总结以释放上下文空间（也可输入 /compact）。");
         }
 
         private void UpdatePeriodButtonLabels()
@@ -429,7 +647,16 @@ namespace AgentCore.Editor.UI.Components
                 : "$0";
         }
 
-        /// <summary>v1.17.0 / v1.23.0: 按当前选中周期渲染 LLM 用量。</summary>
+        private static string FormatEstimatedTooltip(long estimatedCallCount)
+        {
+            var count = Math.Max(1L, estimatedCallCount);
+            return Loc.Tr(
+                "contextUsage.estimated.tooltip",
+                "包含 {0} 次本地估算调用（服务端未返回用量或流式响应中断）。",
+                count);
+        }
+
+        /// <summary>v1.17.0 / v1.23.0 / v1.24.0: 按当前选中周期渲染 LLM 用量与持久化降级提示。</summary>
         private void RenderUsage()
         {
             if (_selectedWindow == UsageWindow.Session)
@@ -440,6 +667,28 @@ namespace AgentCore.Editor.UI.Components
             {
                 RenderPeriodUsage(_selectedWindow);
             }
+
+            RenderPersistenceWarning();
+        }
+
+        private void RenderPersistenceWarning()
+        {
+            if (UsageLedger.PersistenceDegraded)
+            {
+                var detail = UsageLedger.PersistenceWarning ?? string.Empty;
+                _persistenceWarningLabel.text = Loc.Tr(
+                    "contextUsage.persistenceDegraded.banner",
+                    "用量存储降级：统计暂存内存中，待磁盘恢复可写后自动合并。");
+                _persistenceWarningBanner.tooltip = detail;
+                _persistenceWarningLabel.tooltip = detail;
+                _persistenceWarningBanner.style.display = DisplayStyle.Flex;
+            }
+            else
+            {
+                _persistenceWarningBanner.tooltip = string.Empty;
+                _persistenceWarningLabel.tooltip = string.Empty;
+                _persistenceWarningBanner.style.display = DisplayStyle.None;
+            }
         }
 
         private void RenderSessionUsage()
@@ -448,6 +697,8 @@ namespace AgentCore.Editor.UI.Components
             var last = UsageLedger.Last;
             double cost = UsageLedger.SessionCostUsd;
             bool partial = UsageLedger.SessionCostPartial;
+            bool hasEstimated = UsageLedger.SessionHasEstimatedCalls;
+            long estimatedCount = UsageLedger.SessionEstimatedCallCount;
 
             _llmUsageRowLabel.text = Loc.Tr("contextUsage.llmUsage.label", "LLM 用量");
             _lastCallRowLabel.text = Loc.Tr("contextUsage.lastCall.label", "上次调用");
@@ -455,15 +706,19 @@ namespace AgentCore.Editor.UI.Components
             if (session == null || session.Calls == 0)
             {
                 _llmUsageValueLabel.text = Loc.Tr("contextUsage.llmUsage.none", "暂无调用");
+                _llmUsageValueLabel.tooltip = string.Empty;
                 _lastCallValueLabel.text = "-";
+                _lastCallValueLabel.tooltip = string.Empty;
                 _headerUsageLabel.text = string.Empty;
+                _headerUsageLabel.tooltip = string.Empty;
                 return;
             }
 
+            var sessionSummary = UsageLedger.GetWindowSummary(UsageWindow.Session);
             string costText = FormatCostUsd(cost, partial);
-            string cacheStatus = session.CacheStatus == "unknown"
-                ? Loc.Tr("contextUsage.cache.unknown", "未知")
-                : session.CacheStatus;
+            string cacheStatus = sessionSummary.CacheMetricsKnown
+                ? $"{sessionSummary.CacheHitRate * 100.0:F0}%"
+                : Loc.Tr("contextUsage.cache.unknown", "未知");
             string usageText = Loc.Tr(
                 "contextUsage.llmUsage.cacheStatusValue",
                 "{0} 次 | 输入 {1}（缓存命中 {2}）| 输出 {3} | 费用 {4}",
@@ -481,12 +736,16 @@ namespace AgentCore.Editor.UI.Components
                     UsageLedger.FormatTokens(session.Reasoning));
             }
 
-            _llmUsageValueLabel.text = usageText;
+            string estimatedPrefix = hasEstimated ? "≈ " : string.Empty;
+            string estimatedTooltip = hasEstimated ? FormatEstimatedTooltip(estimatedCount) : string.Empty;
 
-            _lastCallValueLabel.text = Loc.Tr("contextUsage.cache.notReported", "缓存未知（服务未上报）");
+            _llmUsageValueLabel.text = estimatedPrefix + usageText;
+            _llmUsageValueLabel.tooltip = estimatedTooltip;
+
+            string lastCallText = Loc.Tr("contextUsage.cache.notReported", "缓存未知（服务未上报）");
             if (last != null && !last.IsEmpty && last.CacheMetricsKnown)
             {
-                _lastCallValueLabel.text = Loc.Tr(
+                lastCallText = Loc.Tr(
                     "contextUsage.lastCall.value",
                     "读缓存 {0} | 写缓存 {1} | 未缓存 {2} | 输出 {3}",
                     UsageLedger.FormatTokens(last.CacheRead),
@@ -495,11 +754,26 @@ namespace AgentCore.Editor.UI.Components
                     UsageLedger.FormatTokens(last.Output));
             }
 
-            _headerUsageLabel.text = Loc.Tr(
+            if (last != null && last.IsEstimated)
+            {
+                _lastCallValueLabel.text = "≈ " + lastCallText;
+                _lastCallValueLabel.tooltip = Loc.Tr(
+                    "contextUsage.estimated.lastCallTooltip",
+                    "上次调用的 token 为本地估算（服务端未返回用量或流式响应中断）。");
+            }
+            else
+            {
+                _lastCallValueLabel.text = lastCallText;
+                _lastCallValueLabel.tooltip = string.Empty;
+            }
+
+            var headerText = Loc.Tr(
                 "contextUsage.cache.header",
                 "缓存 {0} · {1}",
                 cacheStatus,
                 costText);
+            _headerUsageLabel.text = estimatedPrefix + headerText;
+            _headerUsageLabel.tooltip = estimatedTooltip;
         }
 
         private void RenderPeriodUsage(UsageWindow window)
@@ -513,20 +787,28 @@ namespace AgentCore.Editor.UI.Components
             if (summary == null || summary.CallCount == 0)
             {
                 _llmUsageValueLabel.text = Loc.Tr("contextUsage.llmUsage.none", "暂无调用");
+                _llmUsageValueLabel.tooltip = string.Empty;
                 _lastCallValueLabel.text = "-";
+                _lastCallValueLabel.tooltip = string.Empty;
                 _headerUsageLabel.text = Loc.Tr(
                     "contextUsage.period.headerEmpty",
                     "{0} · 暂无调用",
                     windowLabel);
+                _headerUsageLabel.tooltip = string.Empty;
                 return;
             }
 
-            var cacheText = summary.CacheMetricsKnown && summary.InputTokens > 0
+            var cacheText = summary.CacheMetricsKnown && (summary.CacheKnownInputTokens > 0 || summary.InputTokens > 0)
                 ? string.Format(CultureInfo.InvariantCulture, "{0:F1}%", summary.CacheHitRate * 100.0)
                 : Loc.Tr("contextUsage.cache.unknown", "未知");
             var costText = FormatCostUsd(summary.CostUsd, summary.CostPartial);
 
             var sb = new StringBuilder();
+            if (summary.HasEstimatedCalls)
+            {
+                sb.Append("≈ ");
+            }
+
             if (summary.WindowDays > 1)
             {
                 sb.Append(Loc.Tr(
@@ -564,14 +846,24 @@ namespace AgentCore.Editor.UI.Components
 
             sb.Append(" | ");
             sb.Append(Loc.Tr("contextUsage.cost.inline", "费用 {0}", costText));
+
+            var estimatedTooltip = summary.HasEstimatedCalls
+                ? FormatEstimatedTooltip(summary.EstimatedCallCount)
+                : string.Empty;
+
             _llmUsageValueLabel.text = sb.ToString();
+            _llmUsageValueLabel.tooltip = estimatedTooltip;
 
             _lastCallValueLabel.text = FormatTopModels(summary.Models, maxCount: 3);
-            _headerUsageLabel.text = Loc.Tr(
+            _lastCallValueLabel.tooltip = estimatedTooltip;
+
+            var headerText = Loc.Tr(
                 "contextUsage.period.header",
                 "{0} · {1}",
                 windowLabel,
                 UsageLedger.FormatWindowSummary(window));
+            _headerUsageLabel.text = summary.HasEstimatedCalls ? "≈ " + headerText : headerText;
+            _headerUsageLabel.tooltip = estimatedTooltip;
         }
 
         private static string FormatTopModels(IReadOnlyList<UsageModelBreakdown> models, int maxCount)
@@ -585,8 +877,9 @@ namespace AgentCore.Editor.UI.Components
             {
                 var m = models[i];
                 if (m == null) continue;
+                var estPrefix = m.HasEstimatedCalls ? "≈" : string.Empty;
                 var costPart = m.CostUsd > 0 ? $" · {FormatCostUsd(m.CostUsd, m.CostPartial)}" : string.Empty;
-                parts.Add($"{m.Model} ({m.CallCount} · {UsageLedger.FormatTokens(m.TotalTokens)}{costPart})");
+                parts.Add($"{m.Model} ({m.CallCount} · {estPrefix}{UsageLedger.FormatTokens(m.TotalTokens)}{costPart})");
             }
 
             return parts.Count > 0 ? string.Join(", ", parts) : "-";

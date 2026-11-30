@@ -31,6 +31,38 @@
     color: rgba(255, 255, 255, 0.9);
 }
 
+/* v1.24.0: Header 右侧一键压缩胶囊按钮（使用字面色值以兼容 Unity USS） */
+.context-usage-panel__compact-header-btn {
+    background-color: rgba(255, 255, 255, 0.08);
+    border-width: 1px;
+    border-color: rgba(255, 255, 255, 0.18);
+    border-radius: 9px;
+    padding-top: 1px;
+    padding-bottom: 1px;
+    padding-left: 7px;
+    padding-right: 7px;
+    margin-left: 0;
+    margin-right: 6px;
+    margin-top: 0;
+    margin-bottom: 0;
+    height: 18px;
+    font-size: 10px;
+    color: rgba(255, 255, 255, 0.85);
+    cursor: link;
+    flex-shrink: 0;
+}
+
+.context-usage-panel__compact-header-btn:hover {
+    background-color: rgba(255, 255, 255, 0.16);
+    border-color: rgba(255, 255, 255, 0.34);
+    color: #ffffff;
+}
+
+.context-usage-panel__compact-header-btn:disabled {
+    opacity: 0.45;
+    cursor: arrow;
+}
+
 /* 展开/收起指示符 (纯视觉,不可独立点击) */
 .context-usage-panel__toggle-indicator {
     font-size: 11px;
@@ -134,6 +166,100 @@
     background-color: rgba(85, 145, 235, 0.52);
     border-color: rgba(130, 190, 255, 0.9);
     color: #ffffff;
+}
+
+/* v1.24.0: 持久化降级非阻断提示条 */
+.context-usage-panel__persistence-warning {
+    background-color: rgba(235, 168, 52, 0.16);
+    border-width: 1px;
+    border-color: rgba(245, 190, 75, 0.55);
+    border-radius: 3px;
+    padding: 4px 7px;
+    margin-top: 4px;
+    margin-bottom: 4px;
+}
+
+.context-usage-panel__persistence-warning Label {
+    font-size: 10px;
+    color: rgb(255, 218, 138);
+    white-space: normal;
+}
+
+/* v1.24.0: 内容区一键压缩上下文操作行与反馈提示 */
+.context-usage-panel__compact-row {
+    flex-direction: row;
+    align-items: center;
+    margin-top: 6px;
+    margin-bottom: 2px;
+}
+
+.context-usage-panel__compact-btn {
+    background-color: rgba(70, 130, 220, 0.28);
+    border-width: 1px;
+    border-color: rgba(110, 175, 255, 0.6);
+    border-radius: 3px;
+    padding-top: 2px;
+    padding-bottom: 2px;
+    padding-left: 8px;
+    padding-right: 8px;
+    margin-left: 0;
+    margin-right: 8px;
+    margin-top: 0;
+    margin-bottom: 0;
+    height: 22px;
+    font-size: 11px;
+    color: #ffffff;
+    cursor: link;
+    flex-shrink: 0;
+}
+
+.context-usage-panel__compact-btn:hover {
+    background-color: rgba(85, 145, 235, 0.42);
+    border-color: rgba(130, 190, 255, 0.85);
+}
+
+.context-usage-panel__compact-btn:disabled {
+    opacity: 0.45;
+    cursor: arrow;
+}
+
+/* 高上下文占用（>= 65%）琥珀高亮样式（header / content 按钮共用） */
+.context-usage-panel__compact-btn--warn {
+    background-color: rgba(235, 168, 52, 0.3);
+    border-color: rgba(245, 190, 75, 0.85);
+    color: rgb(255, 230, 165);
+    -unity-font-style: bold;
+}
+
+.context-usage-panel__compact-btn--warn:hover {
+    background-color: rgba(245, 180, 62, 0.44);
+    border-color: rgba(255, 210, 105, 0.95);
+    color: #ffffff;
+}
+
+.context-usage-panel__compact-hint {
+    font-size: 10px;
+    color: rgba(255, 255, 255, 0.62);
+    white-space: normal;
+    flex-shrink: 1;
+}
+
+.context-usage-panel__compact-feedback {
+    font-size: 11px;
+    color: rgb(155, 235, 175);
+    background-color: rgba(51, 204, 77, 0.14);
+    border-width: 1px;
+    border-color: rgba(51, 204, 77, 0.4);
+    border-radius: 3px;
+    padding: 3px 7px;
+    margin-top: 4px;
+    white-space: normal;
+}
+
+.context-usage-panel__compact-feedback--error {
+    color: rgb(255, 196, 150);
+    background-color: rgba(235, 120, 75, 0.16);
+    border-color: rgba(235, 130, 85, 0.5);
 }
 
 .context-usage-panel__compression-badge {

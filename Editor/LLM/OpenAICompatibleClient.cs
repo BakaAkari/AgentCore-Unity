@@ -5,6 +5,7 @@ using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using AgentCore.Editor.Config;
+using AgentCore.Editor.Core;
 using AgentCore.Editor.Utils;
 using Newtonsoft.Json.Linq;
 using UnityEngine;
@@ -42,6 +43,7 @@ namespace AgentCore.Editor.LLM
 
             // 首次发送：应用当前已知的 pruning 规则
             var body = RequestPruningRegistry.ApplyPruning(endpoint, model, enrichedJson);
+            var finalBody = body;
             var (response, responseBody) = await SendPostAsync(url, apiKey, body, ct);
 
             // 400 → 尝试从错误消息学习禁字段 / reasoning 档位约束，学到则重建请求重试一次（最多 1 次，不递归）
@@ -58,6 +60,7 @@ namespace AgentCore.Editor.LLM
                     // 重建（而非复用旧 body）：档位约束只在 enrichment 阶段生效。
                     var retryEnriched = BuildRequestJson(messages, tools, false, contentMaxTokens, reasoningLevelOverride);
                     var retryBody = RequestPruningRegistry.ApplyPruning(endpoint, model, retryEnriched);
+                    finalBody = retryBody;
                     (response, responseBody) = await SendPostAsync(url, apiKey, retryBody, ct);
                 }
             }
@@ -70,28 +73,64 @@ namespace AgentCore.Editor.LLM
                     throw LlmHttpException.FromResponse(response, responseBody);
                 }
 
-                var result = JsonHelper.Deserialize<ChatCompletionResponse>(responseBody);
-                if (result == null)
-                {
-                    throw new InvalidOperationException($"Failed to parse LLM response:\n{responseBody}");
-                }
+                bool responseReceived = true;
+                bool usageRecorded = false;
+                LlmUsage providerUsage = null;
+                string responseModel = model;
+                string outputText = null;
+                string reasoningText = null;
+                string toolCallsText = null;
 
-                // v1.17.0: 归一化 usage（含缓存命中分量）+ 保留 reasoning_content 供 DeepSeek 回传
-                JObject raw = null;
-                try { raw = JObject.Parse(responseBody); } catch { /* 已成功反序列化，raw 仅用于扩展字段 */ }
-                var usage = LlmUsage.FromOpenAI(raw?["usage"] as JObject, result.Model ?? model);
-                result.NormalizedUsage = usage;
-                var message = result.GetMessage();
-                if (message != null)
+                try
                 {
-                    ToolCallIntegrity.MarkInvalid(message.ToolCalls, result.Choices?[0]?.FinishReason);
-                    message.Usage = usage;
-                    var reasoning = ReasoningFieldExtractor.ExtractFromObject(raw?["choices"]?[0]?["message"] as JObject);
-                    if (!string.IsNullOrEmpty(reasoning)) message.ReasoningContent = reasoning;
-                }
-                UsageLedger.Record(usage, "openai");
+                    var result = JsonHelper.Deserialize<ChatCompletionResponse>(responseBody);
+                    if (result == null)
+                    {
+                        outputText = responseBody;
+                        throw new InvalidOperationException($"Failed to parse LLM response:\n{responseBody}");
+                    }
 
-                return result;
+                    // v1.17.0: 归一化 usage（含缓存命中分量）+ 保留 reasoning_content 供 DeepSeek 回传
+                    JObject raw = null;
+                    try { raw = JObject.Parse(responseBody); } catch { /* 已成功反序列化，raw 仅用于扩展字段 */ }
+                    responseModel = !string.IsNullOrEmpty(result.Model) ? result.Model : model;
+                    providerUsage = LlmUsage.FromOpenAI(raw?["usage"] as JObject, responseModel);
+
+                    var message = result.GetMessage();
+                    if (message != null)
+                    {
+                        ToolCallIntegrity.MarkInvalid(message.ToolCalls, result.Choices?[0]?.FinishReason);
+                        var reasoning = ReasoningFieldExtractor.ExtractFromObject(raw?["choices"]?[0]?["message"] as JObject);
+                        if (!string.IsNullOrEmpty(reasoning)) message.ReasoningContent = reasoning;
+                        outputText = message.Content;
+                        reasoningText = message.ReasoningContent;
+                        toolCallsText = FormatToolCallsForEstimation(message.ToolCalls);
+                    }
+
+                    var usage = FinalizeAndRecordUsage(
+                        responseReceived, ref usageRecorded, providerUsage, responseModel,
+                        finalBody, outputText, reasoningText, toolCallsText, "openai");
+                    result.NormalizedUsage = usage;
+                    if (message != null) message.Usage = usage;
+
+                    return result;
+                }
+                finally
+                {
+                    if (responseReceived && !usageRecorded)
+                    {
+                        try
+                        {
+                            FinalizeAndRecordUsage(
+                                responseReceived, ref usageRecorded, providerUsage, responseModel,
+                                finalBody, outputText ?? responseBody, reasoningText, toolCallsText, "openai");
+                        }
+                        catch (Exception ex)
+                        {
+                            AgentCoreLog.Warning($"[AgentCore] Failed to record fallback OpenAI usage in finally: {ex.Message}");
+                        }
+                    }
+                }
             }
         }
 
@@ -194,6 +233,7 @@ namespace AgentCore.Editor.LLM
 
             // 首次发送
             var body = RequestPruningRegistry.ApplyPruning(endpoint, model, enrichedJson);
+            var finalBody = body;
             var response = await SendPostForStreamAsync(url, apiKey, body, ct);
 
             // Header 阶段 400 → 学习禁字段 / reasoning 档位 → 重试一次（此时流未开始，重试安全）
@@ -213,6 +253,7 @@ namespace AgentCore.Editor.LLM
                     // 重建（而非复用旧 body）：档位约束只在 enrichment 阶段生效。
                     var retryEnriched = BuildRequestJson(messages, tools, true, contentMaxTokens, reasoningLevelOverride);
                     var retryBody = RequestPruningRegistry.ApplyPruning(endpoint, model, retryEnriched);
+                    finalBody = retryBody;
                     response = await SendPostForStreamAsync(url, apiKey, retryBody, ct);
                 }
                 else
@@ -230,88 +271,205 @@ namespace AgentCore.Editor.LLM
                     throw LlmHttpException.FromResponse(response, errorBody);
                 }
 
-                // 读取 SSE 流
-                using var stream = await response.Content.ReadAsStreamAsync();
+                bool responseReceived = true;
+                bool usageRecorded = false;
 
                 // 用于拼接完整的 assistant 消息
                 var contentBuilder = new StringBuilder();
                 var toolCalls = new List<ToolCall>();
                 var toolCallBuilders = new Dictionary<int, ToolCallBuilder>();
                 var reasoningBuilder = new StringBuilder();
-                LlmUsage usage = null;
+                LlmUsage providerUsage = null;
+                string responseModel = model;
                 string finishReason = null;
 
-                await _streamParser.ParseStreamAsync(stream, chunk =>
+                try
                 {
-                    switch (chunk.Type)
+                    // 读取 SSE 流
+                    using var stream = await response.Content.ReadAsStreamAsync();
+
+                    await _streamParser.ParseStreamAsync(stream, chunk =>
                     {
-                        case StreamChunkType.ContentToken:
-                            contentBuilder.Append(chunk.Content);
-                            onChunk?.Invoke(chunk);
-                            break;
+                        switch (chunk.Type)
+                        {
+                            case StreamChunkType.ContentToken:
+                                contentBuilder.Append(chunk.Content);
+                                onChunk?.Invoke(chunk);
+                                break;
 
-                        case StreamChunkType.ReasoningToken:
-                            reasoningBuilder.Append(chunk.ReasoningContent);
-                            onChunk?.Invoke(chunk);
-                            break;
+                            case StreamChunkType.ReasoningToken:
+                                reasoningBuilder.Append(chunk.ReasoningContent);
+                                onChunk?.Invoke(chunk);
+                                break;
 
-                        case StreamChunkType.Usage:
-                            usage = chunk.Usage;
-                            if (usage != null && string.IsNullOrEmpty(usage.Model)) usage.Model = model;
-                            onChunk?.Invoke(chunk);
-                            break;
+                            case StreamChunkType.Usage:
+                                providerUsage = chunk.Usage;
+                                if (providerUsage != null)
+                                {
+                                    if (!string.IsNullOrEmpty(providerUsage.Model)) responseModel = providerUsage.Model;
+                                    else providerUsage.Model = responseModel;
+                                }
+                                onChunk?.Invoke(chunk);
+                                break;
 
-                        case StreamChunkType.ToolCallDelta:
-                            // 拼接工具调用的增量 JSON（Phase 2 完整使用）
-                            AccumulateToolCallDelta(chunk.ToolCallDelta, toolCallBuilders);
-                            onChunk?.Invoke(chunk);
-                            break;
+                            case StreamChunkType.ToolCallDelta:
+                                // 拼接工具调用的增量 JSON（Phase 2 完整使用）
+                                AccumulateToolCallDelta(chunk.ToolCallDelta, toolCallBuilders);
+                                onChunk?.Invoke(chunk);
+                                break;
 
-                        case StreamChunkType.Done:
-                            if (!string.IsNullOrEmpty(chunk.FinishReason))
-                                finishReason = chunk.FinishReason;
-                            onChunk?.Invoke(chunk);
-                            break;
+                            case StreamChunkType.Done:
+                                if (!string.IsNullOrEmpty(chunk.FinishReason))
+                                    finishReason = chunk.FinishReason;
+                                onChunk?.Invoke(chunk);
+                                break;
 
-                        case StreamChunkType.Error:
-                            AgentCoreLog.Warning($"[AgentCore] Stream error: {chunk.Error}");
-                            onChunk?.Invoke(chunk);
-                            break;
+                            case StreamChunkType.Error:
+                                AgentCoreLog.Warning($"[AgentCore] Stream error: {chunk.Error}");
+                                onChunk?.Invoke(chunk);
+                                break;
+                        }
+                    }, ct);
+
+                    if (string.Equals(finishReason, "content_filter", StringComparison.OrdinalIgnoreCase))
+                        throw new LlmContentFilterException("LLM response was blocked by the provider's content filter (finish_reason=content_filter).");
+
+                    // 构建完整的 tool_calls 列表
+                    foreach (var builder in toolCallBuilders.Values)
+                    {
+                        // v1.14.14 fix: Build() 在 function.name 缺失时返回 null（数据不完整），
+                        // 这里跳过而非加入列表，避免把残缺的 assistant tool_call 写进历史 / 发回 API
+                        // 触发 vLLM `function.name Field required` 400。
+                        var built = builder.Build();
+                        if (built != null)
+                        {
+                            toolCalls.Add(built);
+                        }
                     }
-                }, ct);
 
-                if (string.Equals(finishReason, "content_filter", StringComparison.OrdinalIgnoreCase))
-                    throw new LlmContentFilterException("LLM response was blocked by the provider's content filter (finish_reason=content_filter).");
+                    // 截断（length）或参数非法的调用标记为不可执行，由 ToolCallDispatcher 回传错误
+                    ToolCallIntegrity.MarkInvalid(toolCalls, finishReason);
+                    if (finishReason == "length")
+                        AgentCoreLog.Warning($"[AgentCore] LLM output hit max_tokens (finish_reason=length); {toolCalls.Count} tool call(s) will not be executed.");
 
-                // 构建完整的 tool_calls 列表
-                foreach (var builder in toolCallBuilders.Values)
+                    // 返回拼接好的完整 assistant 消息
+                    var content = contentBuilder.ToString();
+                    var reasoning = reasoningBuilder.Length > 0 ? reasoningBuilder.ToString() : null;
+                    var assistant = ChatMessage.Assistant(
+                        string.IsNullOrEmpty(content) ? null : content,
+                        toolCalls.Count > 0 ? toolCalls : null
+                    );
+                    if (reasoning != null) assistant.ReasoningContent = reasoning;
+
+                    var finalUsage = FinalizeAndRecordUsage(
+                        responseReceived, ref usageRecorded, providerUsage, responseModel ?? model,
+                        finalBody, content, reasoning, FormatToolCallBuildersForEstimation(toolCallBuilders), "openai-stream");
+                    assistant.Usage = finalUsage;
+                    return assistant;
+                }
+                finally
                 {
-                    // v1.14.14 fix: Build() 在 function.name 缺失时返回 null（数据不完整），
-                    // 这里跳过而非加入列表，避免把残缺的 assistant tool_call 写进历史 / 发回 API
-                    // 触发 vLLM `function.name Field required` 400。
-                    var built = builder.Build();
-                    if (built != null)
+                    if (responseReceived && !usageRecorded)
                     {
-                        toolCalls.Add(built);
+                        try
+                        {
+                            FinalizeAndRecordUsage(
+                                responseReceived, ref usageRecorded, providerUsage, responseModel ?? model,
+                                finalBody, contentBuilder.ToString(),
+                                reasoningBuilder.Length > 0 ? reasoningBuilder.ToString() : null,
+                                FormatToolCallBuildersForEstimation(toolCallBuilders), "openai-stream");
+                        }
+                        catch (Exception ex)
+                        {
+                            AgentCoreLog.Warning($"[AgentCore] Failed to record fallback OpenAI stream usage in finally: {ex.Message}");
+                        }
                     }
                 }
-
-                // 截断（length）或参数非法的调用标记为不可执行，由 ToolCallDispatcher 回传错误
-                ToolCallIntegrity.MarkInvalid(toolCalls, finishReason);
-                if (finishReason == "length")
-                    AgentCoreLog.Warning($"[AgentCore] LLM output hit max_tokens (finish_reason=length); {toolCalls.Count} tool call(s) will not be executed.");
-
-                // 返回拼接好的完整 assistant 消息
-                var content = contentBuilder.ToString();
-                var assistant = ChatMessage.Assistant(
-                    string.IsNullOrEmpty(content) ? null : content,
-                    toolCalls.Count > 0 ? toolCalls : null
-                );
-                if (reasoningBuilder.Length > 0) assistant.ReasoningContent = reasoningBuilder.ToString();
-                assistant.Usage = usage;
-                UsageLedger.Record(usage, "openai-stream");
-                return assistant;
             }
+        }
+
+        /// <summary>
+        /// 归一化本次 OpenAI 调用的最终用量：服务端返回有效非空 usage 时按原值保留（<c>IsEstimated = false</c>）；
+        /// 服务端省略 usage、返回全零或流在最终 usage chunk 前中止时，基于请求体与已累积输出做本地估算（<c>IsEstimated = true</c>）。
+        /// </summary>
+        internal static LlmUsage ResolveUsage(
+            LlmUsage providerUsage,
+            string model,
+            string requestBodyJson,
+            string outputText,
+            string reasoningText = null,
+            string toolCallsText = null)
+        {
+            if (providerUsage != null && !providerUsage.IsEmpty)
+            {
+                var resolved = providerUsage.Clone();
+                if (string.IsNullOrEmpty(resolved.Model)) resolved.Model = model;
+                return resolved;
+            }
+
+            int inputTokens = TokenCounter.EstimateTokens(requestBodyJson);
+            int contentTokens = TokenCounter.EstimateTokens(outputText);
+            int reasoningTokens = TokenCounter.EstimateTokens(reasoningText);
+            int toolCallTokens = TokenCounter.EstimateTokens(toolCallsText);
+            int outputTokens = contentTokens + reasoningTokens + toolCallTokens;
+
+            return new LlmUsage
+            {
+                Model = model,
+                InputUncached = inputTokens,
+                Output = outputTokens,
+                Reasoning = reasoningTokens,
+                Calls = 1,
+                CacheMetricsKnown = false,
+                IsEstimated = true
+            };
+        }
+
+        /// <summary>
+        /// 仅在已收到 HTTP 2xx 响应且尚未记账时解析并记录一次用量；防止连接前失败/4xx/5xx 误记以及重复记账。
+        /// </summary>
+        internal static LlmUsage FinalizeAndRecordUsage(
+            bool responseReceived,
+            ref bool usageRecorded,
+            LlmUsage providerUsage,
+            string model,
+            string requestBodyJson,
+            string outputText,
+            string reasoningText,
+            string toolCallsText,
+            string source)
+        {
+            if (!responseReceived || usageRecorded) return null;
+            usageRecorded = true;
+            var resolved = ResolveUsage(providerUsage, model, requestBodyJson, outputText, reasoningText, toolCallsText);
+            UsageLedger.Record(resolved, source);
+            return resolved;
+        }
+
+        private static string FormatToolCallsForEstimation(List<ToolCall> toolCalls)
+        {
+            if (toolCalls == null || toolCalls.Count == 0) return null;
+            var sb = new StringBuilder();
+            foreach (var tc in toolCalls)
+            {
+                if (tc?.Function == null) continue;
+                if (!string.IsNullOrEmpty(tc.Function.Name)) sb.AppendLine(tc.Function.Name);
+                if (!string.IsNullOrEmpty(tc.Function.Arguments)) sb.AppendLine(tc.Function.Arguments);
+            }
+            return sb.Length > 0 ? sb.ToString() : null;
+        }
+
+        private static string FormatToolCallBuildersForEstimation(Dictionary<int, ToolCallBuilder> builders)
+        {
+            if (builders == null || builders.Count == 0) return null;
+            var sb = new StringBuilder();
+            foreach (var builder in builders.Values)
+            {
+                if (builder == null) continue;
+                if (!string.IsNullOrEmpty(builder.FunctionName)) sb.AppendLine(builder.FunctionName);
+                if (builder.ArgumentsBuilder.Length > 0) sb.AppendLine(builder.ArgumentsBuilder.ToString());
+            }
+            return sb.Length > 0 ? sb.ToString() : null;
         }
 
         /// <summary>

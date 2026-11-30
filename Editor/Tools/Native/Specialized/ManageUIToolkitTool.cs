@@ -27,7 +27,7 @@ namespace AgentCore.Editor.Tools.Native.Specialized
                       "create_ui_document (attach UIDocument component to GameObject with UXML/PanelSettings), " +
                       "query_elements (inspect visual tree structure of a UIDocument), " +
                       "create_panel_settings (PanelSettings asset for resolution/scaling), " +
-                      "generate_code (C# template for binding UI elements). " +
+                      "create_editor_window_template / create_custom_element_template (generate empty C# boilerplate stubs — for custom C# scripts, prefer single-shot manage_script(action=\"create\", path=..., content=...)). " +
                       "USE FOR: creating modern runtime UI (recommended over uGUI for new projects in Unity 2023+), " +
                       "building Editor tools/inspectors/windows with UI Toolkit, USS styling (flexbox-like layout). " +
                       "NOT FOR: legacy uGUI Canvas/Button/Image (use manage_ui), IMGUI OnGUI code. " +
@@ -58,7 +58,7 @@ namespace AgentCore.Editor.Tools.Native.Specialized
                         ""create_editor_window_template"", ""validate_uxml"", ""add_binding"",
                         ""create_custom_element_template"", ""list_assets""
                     ],
-                    ""description"": ""Action to perform on UI Toolkit assets""
+                    ""description"": ""Action to perform on UI Toolkit assets. Note: create_editor_window_template and create_custom_element_template generate empty boilerplate stubs; for custom C# scripts, prefer single-shot manage_script(action='create', path=..., content=...).""
                 },
                 ""path"": {
                     ""type"": ""string"",
@@ -166,7 +166,7 @@ namespace AgentCore.Editor.Tools.Native.Specialized
         /// </summary>
         public ToolMetadata Metadata => new ToolMetadata(
             name: "manage_ui_toolkit",
-            description: "Manage Unity UI Toolkit (UIElements): create/edit UXML documents and USS stylesheets, configure UIDocument components, query elements, manage PanelSettings, and generate UI Toolkit code templates. Use this for the new Unity UI system (not legacy uGUI).",
+            description: "Manage Unity UI Toolkit (UIElements): create/edit UXML documents and USS stylesheets, configure UIDocument components, query elements, manage PanelSettings, and generate empty UI Toolkit C# boilerplate templates (for custom C# scripts, prefer single-shot manage_script(action='create', path=..., content=...)). Use this for the new Unity UI system (not legacy uGUI).",
             category: "Specialized",
             parametersSchema: _parametersSchema,
             requiresMainThread: true

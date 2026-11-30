@@ -217,11 +217,15 @@ namespace AgentCore.Editor.Config.Settings.Pages
                     _pendingOps.Add(() => store.SetUtility(utilId));
                 }
 
-                // v1.17.0 / v1.23.0: 会话用量 + 多周期持久化用量摘要 + 仅清零当前会话按钮
+                // v1.17.0 / v1.23.0 / v1.24.0: 会话用量 + 多周期持久化用量摘要（含估算 ≈ 提示）+ 仅清零当前会话按钮
+                var estimatedTooltip = Loc.Tr(
+                    "settings.model.usageEstimatedTooltip",
+                    "Contains locally estimated call(s) where the provider omitted usage or the stream was interrupted.");
+                var sessionEstimated = UsageLedger.SessionHasEstimatedCalls;
                 EditorGUILayout.BeginHorizontal();
                 EditorGUILayout.LabelField(
-                    Loc.Tr("settings.model.usage", "Session Usage"),
-                    AgentCore.Editor.LLM.UsageLedger.FormatSessionSummary(),
+                    new GUIContent(Loc.Tr("settings.model.usage", "Session Usage"), sessionEstimated ? estimatedTooltip : string.Empty),
+                    new GUIContent(FormatSessionUsageDisplay(), sessionEstimated ? estimatedTooltip : string.Empty),
                     EditorStyles.wordWrappedMiniLabel);
                 if (GUILayout.Button(
                     new GUIContent(
@@ -234,14 +238,23 @@ namespace AgentCore.Editor.Config.Settings.Pages
                 }
                 EditorGUILayout.EndHorizontal();
 
+                var historyEstimated = UsageLedger.GetWindowSummary(UsageWindow.Days90)?.HasEstimatedCalls ?? false;
                 EditorGUILayout.LabelField(
-                    Loc.Tr("settings.model.usageHistory", "History (1d / 7d / 30d / 90d)"),
-                    FormatMultiWindowUsageSummary(),
+                    new GUIContent(Loc.Tr("settings.model.usageHistory", "History (1d / 7d / 30d / 90d)"), historyEstimated ? estimatedTooltip : string.Empty),
+                    new GUIContent(FormatMultiWindowUsageSummary(), historyEstimated ? estimatedTooltip : string.Empty),
                     EditorStyles.wordWrappedMiniLabel);
                 context.Ui.DrawHelpText(Loc.Tr(
                     "settings.model.usageHistoryHint",
                     "Reset Session clears only current session counters; persistent 90-day history is preserved and can be managed on the Dashboard page."));
             });
+        }
+
+        internal static string FormatSessionUsageDisplay()
+        {
+            var summary = UsageLedger.FormatSessionSummary();
+            if (UsageLedger.SessionHasEstimatedCalls && !string.IsNullOrEmpty(summary) && !summary.StartsWith("≈", StringComparison.Ordinal))
+                return "≈ " + summary;
+            return summary;
         }
 
         internal static string FormatMultiWindowUsageSummary()
@@ -258,14 +271,15 @@ namespace AgentCore.Editor.Config.Settings.Pages
             if (summary == null || summary.CallCount == 0)
                 return $"{label}: 0";
 
-            var tokens = UsageLedger.FormatTokens(summary.TotalTokens);
+            var estPrefix = summary.HasEstimatedCalls ? "≈" : string.Empty;
+            var tokens = estPrefix + UsageLedger.FormatTokens(summary.TotalTokens);
             if (summary.CostUsd > 0)
             {
                 var cost = summary.CostUsd >= 1.0
                     ? summary.CostUsd.ToString("F2", CultureInfo.InvariantCulture)
                     : summary.CostUsd.ToString("F4", CultureInfo.InvariantCulture);
                 var partial = summary.CostPartial ? "+" : string.Empty;
-                return $"{label}: {summary.CallCount} ({tokens}, ${cost}{partial})";
+                return $"{label}: {summary.CallCount} ({tokens}, {estPrefix}${cost}{partial})";
             }
 
             return $"{label}: {summary.CallCount} ({tokens})";

@@ -134,6 +134,20 @@ namespace AgentCore.Editor.LLM
         /// </summary>
         [JsonProperty("supports_tool_changes")] public bool SupportsToolChanges;
 
+        /// <summary>
+        /// 长上下文分档阈值（总输入 token，含缓存读写）。总输入<b>超过</b>该值时整次调用按长上下文价格计费；0 = 不分档。
+        /// </summary>
+        [JsonProperty("long_context_threshold")] public int LongContextThreshold;
+
+        /// <summary>长上下文档输入价格（美元 / 百万 token）。</summary>
+        [JsonProperty("long_context_input_price")] public double LongContextInputPrice;
+
+        /// <summary>长上下文档输出价格（美元 / 百万 token）。</summary>
+        [JsonProperty("long_context_output_price")] public double LongContextOutputPrice;
+
+        /// <summary>长上下文档缓存读取价格；0 = 按长上下文输入价 / 标准输入价的比例缩放标准缓存读价。</summary>
+        [JsonProperty("long_context_cache_read_price")] public double LongContextCacheReadPrice;
+
         /// <summary>估算缓存读价格（未配置时按 0.1× 输入价）。</summary>
         public double EffectiveCacheReadPrice => CacheReadPrice > 0 ? CacheReadPrice : InputPrice * 0.1;
 
@@ -149,18 +163,46 @@ namespace AgentCore.Editor.LLM
         /// <summary>价格是否已知。</summary>
         public bool HasPricing => InputPrice > 0 || OutputPrice > 0;
 
+        /// <summary>该档案是否声明了有效的长上下文分档价格。</summary>
+        public bool HasLongContextPricing =>
+            LongContextThreshold > 0 && (LongContextInputPrice > 0 || LongContextOutputPrice > 0);
+
+        /// <summary>给定总输入 token 时是否落入长上下文价格档（严格大于阈值）。</summary>
+        public bool UsesLongContextPricing(long totalInputTokens) =>
+            HasLongContextPricing && totalInputTokens > LongContextThreshold;
+
         /// <summary>
-        /// 估算一次调用的美元成本；价格未知返回 null。
+        /// 估算一次调用的美元成本；价格未知返回 null。总输入超过 <see cref="LongContextThreshold"/> 时，
+        /// 整次调用（输入、缓存读写、输出）切换到长上下文档价格。
         /// </summary>
         public double? EstimateCostUsd(LlmUsage usage, bool ttl1h = false)
         {
             if (usage == null || !HasPricing) return null;
             const double perToken = 1.0 / 1_000_000.0;
-            return (usage.InputUncached * InputPrice
-                    + usage.CacheRead * EffectiveCacheReadPrice
-                    + usage.CacheWrite * EffectiveCacheWritePrice(ttl1h)
-                    + usage.Output * OutputPrice) * perToken;
+
+            double input = InputPrice;
+            double output = OutputPrice;
+            double cacheRead = EffectiveCacheReadPrice;
+            double cacheWrite = EffectiveCacheWritePrice(ttl1h);
+
+            if (UsesLongContextPricing(usage.TotalInput))
+            {
+                var longInput = LongContextInputPrice > 0 ? LongContextInputPrice : InputPrice;
+                var scale = InputPrice > 0 ? longInput / InputPrice : 1.0;
+                input = longInput;
+                output = LongContextOutputPrice > 0 ? LongContextOutputPrice : OutputPrice;
+                cacheRead = LongContextCacheReadPrice > 0 ? LongContextCacheReadPrice : cacheRead * scale;
+                cacheWrite *= scale;
+            }
+
+            return (usage.InputUncached * input
+                    + usage.CacheRead * cacheRead
+                    + usage.CacheWrite * cacheWrite
+                    + usage.Output * output) * perToken;
         }
+
+        /// <summary>浅拷贝（从家族模板派生内置定价条目用）。</summary>
+        internal ModelProfile CloneProfile() => (ModelProfile)MemberwiseClone();
     }
 
     /// <summary>
@@ -168,8 +210,9 @@ namespace AgentCore.Editor.LLM
     /// <para>
     /// 取代散落在 <c>ReasoningParamMapper</c> / <c>ContextWindowManager</c> / <c>ModelCapabilityDetector</c>
     /// 中的三张前缀表成为"模型知识"的单一真源（旧表保留为未命中时的兜底，不破坏现有行为）。
-    /// 内置条目覆盖 Anthropic 全系（协议细节必须精确，发错 400）；其他家族只记录协议相关的
-    /// 家族标识，价格留空，由用户在覆盖文件中按自己的合同价填写。
+    /// 内置条目覆盖 Anthropic 全系（协议细节必须精确，发错 400）；其他家族（OpenAI / Gemini / DeepSeek /
+    /// Kimi / Qwen / GLM）内置<b>近似</b>公开价（含长上下文分档），合同价不同可在覆盖文件中改写。
+    /// 查找时剥离网关前缀，并把版本号中的 <c>.</c> 视同 <c>-</c>（<c>anthropic/claude-sonnet-4.5</c> 命中 <c>claude-sonnet-4-5</c>）。
     /// </para>
     /// <para>
     /// 覆盖文件：<c>UserSettings/AgentCore/ModelRegistry.json</c>（数组，字段同 <see cref="ModelProfile"/>；
@@ -189,21 +232,35 @@ namespace AgentCore.Editor.LLM
 
         private static readonly ModelProfile Unknown = new() { Prefix = "", Family = ModelFamily.Unknown };
 
+        // 家族协议/档位模板：定价条目从模板派生，新增的更长前缀不会改变原先命中时的 reasoning 行为。
+        private static readonly ModelProfile GptPlainTemplate = new() { Family = ModelFamily.OpenAI };
+        private static readonly ModelProfile GptXHighTemplate = new() { Family = ModelFamily.OpenAI, MinEffort = "minimal", MaxEffort = "xhigh", SupportsMinimal = true, SupportsNone = false, ReasoningProtocol = ReasoningProtocols.OpenAIEffort };
+        private static readonly ModelProfile Gpt5Template = new() { Family = ModelFamily.OpenAI, MinEffort = "minimal", MaxEffort = "high", SupportsMinimal = true, SupportsNone = false, ReasoningProtocol = ReasoningProtocols.OpenAIEffort };
+        private static readonly ModelProfile OSeriesTemplate = new() { Family = ModelFamily.OpenAI, MinEffort = "low", MaxEffort = "high", SupportsMinimal = false, SupportsNone = false, ReasoningProtocol = ReasoningProtocols.OpenAIEffort };
+        private static readonly ModelProfile GeminiTemplate = new() { Family = ModelFamily.Gemini, MinEffort = "minimal", MaxEffort = "high", SupportsMinimal = true };
+        private static readonly ModelProfile DeepSeekTemplate = new() { Family = ModelFamily.DeepSeek, EchoReasoningContent = true, MinEffort = "low", MaxEffort = "high", SupportsMinimal = false };
+        private static readonly ModelProfile QwenTemplate = new() { Family = ModelFamily.Qwen, MinEffort = "low", MaxEffort = "high", SupportsMinimal = false };
+        private static readonly ModelProfile GlmTemplate = new() { Family = ModelFamily.Glm, MinEffort = "low", MaxEffort = "high", SupportsMinimal = false };
+        // Kimi 没有专属协议差异：保持 Unknown 家族，reasoning 行为与未登记时一致，只补价格。
+        private static readonly ModelProfile KimiTemplate = new() { Family = ModelFamily.Unknown };
+
         /// <summary>
-        /// 内置条目。价格来源：Anthropic 官方价目（2026-10）；其它家族价格未内置。
+        /// 内置条目（美元 / 百万 token）。Anthropic：官方价目（2026-11）；其它家族：近似公开价（2026-11），仅供成本估算。
         /// </summary>
         private static readonly List<ModelProfile> BuiltIns = new()
         {
             // ── Anthropic: 思考始终开启的一代（disabled / budget_tokens / temperature 均 400）──
+            Claude("claude-fable-5-2", 8, 40, 0.20, ThinkingMode.AlwaysOn, "effort_low", temp: false, xhigh: true, toolChanges: true),
             Claude("claude-fable-5-1", 10, 50, 0.25, ThinkingMode.AlwaysOn, "effort_low", temp: false, xhigh: true, toolChanges: true),
-            Claude("claude-fable-5", 10, 50, 0, ThinkingMode.AlwaysOn, "effort_low", temp: false, xhigh: true, toolChanges: true),
+            Claude("claude-fable-5", 10, 50, 1.0, ThinkingMode.AlwaysOn, "effort_low", temp: false, xhigh: true, toolChanges: true),
+            Claude("claude-mythos-5-2", 8, 40, 0.20, ThinkingMode.AlwaysOn, "effort_low", temp: false, xhigh: true, toolChanges: true),
             Claude("claude-mythos-5-1", 10, 50, 0.25, ThinkingMode.AlwaysOn, "effort_low", temp: false, xhigh: true, toolChanges: true),
-            Claude("claude-mythos-5", 10, 50, 0, ThinkingMode.AlwaysOn, "effort_low", temp: false, xhigh: true, toolChanges: true),
+            Claude("claude-mythos-5", 10, 50, 1.0, ThinkingMode.AlwaysOn, "effort_low", temp: false, xhigh: true, toolChanges: true),
             Claude("claude-opus-5-5", 4, 20, 0.20, ThinkingMode.AlwaysOn, "effort_low", temp: false, xhigh: true, toolChanges: true),
-            Claude("claude-sonnet-5-5", 2, 10, 0.20, ThinkingMode.AlwaysOn, "between_tools", temp: false, xhigh: true, toolChanges: true),
+            Claude("claude-sonnet-5-5", 2, 10, 0.10, ThinkingMode.AlwaysOn, "between_tools", temp: false, xhigh: true, toolChanges: true),
             // ── Anthropic: adaptive，默认开启但可关闭 ──
             Claude("claude-opus-5", 5, 25, 0, ThinkingMode.AdaptiveDefaultOn, "disabled", temp: false, xhigh: true, toolChanges: true),
-            Claude("claude-haiku-5-5", 0.10, 0.50, 0, ThinkingMode.AdaptiveDefaultOn, "disabled", temp: false, xhigh: true),
+            LongContext(Claude("claude-haiku-5-5", 0.10, 0.50, 0, ThinkingMode.AdaptiveDefaultOn, "disabled", temp: false, xhigh: true), 100_000, 0.50, 2.50),
             // ── Anthropic: adaptive，省略即不思考 ──
             Claude("claude-opus-4-8", 5, 25, 0, ThinkingMode.AdaptiveExplicit, "omit", temp: false, xhigh: true, toolChanges: true),
             Claude("claude-opus-4-7", 5, 25, 0, ThinkingMode.AdaptiveExplicit, "omit", temp: false, xhigh: true),
@@ -212,31 +269,132 @@ namespace AgentCore.Editor.LLM
             Claude("claude-sonnet-4-6", 3, 15, 0, ThinkingMode.AdaptiveExplicit, "omit", temp: true, xhigh: false),
             // ── Anthropic: budget_tokens 旧形态 ──
             Claude("claude-opus-4-5", 5, 25, 0, ThinkingMode.BudgetTokens, "omit", temp: true, xhigh: false, effort: true, ctx: 200_000, maxOut: 64_000),
-            Claude("claude-sonnet-4-5", 3, 15, 0, ThinkingMode.BudgetTokens, "omit", temp: true, xhigh: false, effort: false, ctx: 200_000, maxOut: 64_000),
+            LongContext(Claude("claude-sonnet-4-5", 3, 15, 0, ThinkingMode.BudgetTokens, "omit", temp: true, xhigh: false, effort: false, ctx: 200_000, maxOut: 64_000), 200_000, 6, 22.50),
             Claude("claude-haiku-4-5", 1, 5, 0, ThinkingMode.BudgetTokens, "omit", temp: true, xhigh: false, effort: false, ctx: 200_000, maxOut: 64_000),
-            Claude("claude-sonnet-4", 0, 0, 0, ThinkingMode.BudgetTokens, "omit", temp: true, xhigh: false, effort: false, ctx: 200_000, maxOut: 64_000),
-            Claude("claude-opus-4", 0, 0, 0, ThinkingMode.BudgetTokens, "omit", temp: true, xhigh: false, effort: false, ctx: 200_000, maxOut: 32_000),
-            Claude("claude-3-7", 0, 0, 0, ThinkingMode.BudgetTokens, "omit", temp: true, xhigh: false, effort: false, ctx: 200_000, maxOut: 64_000),
+            LongContext(Claude("claude-sonnet-4", 3, 15, 0, ThinkingMode.BudgetTokens, "omit", temp: true, xhigh: false, effort: false, ctx: 200_000, maxOut: 64_000), 200_000, 6, 22.50),
+            Claude("claude-opus-4-1", 15, 75, 0, ThinkingMode.BudgetTokens, "omit", temp: true, xhigh: false, effort: false, ctx: 200_000, maxOut: 32_000),
+            Claude("claude-opus-4", 15, 75, 0, ThinkingMode.BudgetTokens, "omit", temp: true, xhigh: false, effort: false, ctx: 200_000, maxOut: 32_000),
+            Claude("claude-3-7", 3, 15, 0, ThinkingMode.BudgetTokens, "omit", temp: true, xhigh: false, effort: false, ctx: 200_000, maxOut: 64_000),
+            Claude("claude-3-5-sonnet", 3, 15, 0, ThinkingMode.None, "omit", temp: true, xhigh: false, effort: false, ctx: 200_000, maxOut: 8_192),
+            Claude("claude-3-5-haiku", 0.80, 4, 0, ThinkingMode.None, "omit", temp: true, xhigh: false, effort: false, ctx: 200_000, maxOut: 8_192),
             Claude("claude-", 0, 0, 0, ThinkingMode.None, "omit", temp: true, xhigh: false, effort: false, ctx: 200_000, maxOut: 8_192),
 
-            // ── OpenAI 原生 reasoning 家族（价格/窗口留空，只声明协议与档位边界）──
-            new() { Prefix = "gpt-5.4", Family = ModelFamily.OpenAI, MinEffort = "minimal", MaxEffort = "xhigh", SupportsMinimal = true, SupportsNone = false, ReasoningProtocol = ReasoningProtocols.OpenAIEffort },
-            new() { Prefix = "gpt-5.3", Family = ModelFamily.OpenAI, MinEffort = "minimal", MaxEffort = "xhigh", SupportsMinimal = true, SupportsNone = false, ReasoningProtocol = ReasoningProtocols.OpenAIEffort },
-            new() { Prefix = "gpt-5.2", Family = ModelFamily.OpenAI, MinEffort = "minimal", MaxEffort = "xhigh", SupportsMinimal = true, SupportsNone = false, ReasoningProtocol = ReasoningProtocols.OpenAIEffort },
-            new() { Prefix = "gpt-5.1", Family = ModelFamily.OpenAI, MinEffort = "minimal", MaxEffort = "xhigh", SupportsMinimal = true, SupportsNone = false, ReasoningProtocol = ReasoningProtocols.OpenAIEffort },
-            new() { Prefix = "gpt-5", Family = ModelFamily.OpenAI, MinEffort = "minimal", MaxEffort = "high", SupportsMinimal = true, SupportsNone = false, ReasoningProtocol = ReasoningProtocols.OpenAIEffort },
+            // ── OpenAI（近似公开价；窗口留空回落旧表）──
+            Priced(GptPlainTemplate, "gpt-6.2", 3, 18, 0.30),
+            Priced(GptPlainTemplate, "gpt-6.2-sol", 3, 18, 0.30),
+            Priced(GptPlainTemplate, "gpt-6.2-astra", 0.50, 3, 0.05),
+            Priced(GptPlainTemplate, "gpt-6.2-mini", 0.50, 3, 0.05),
+            Priced(GptXHighTemplate, "gpt-5.4", 2.50, 15, 0.25, longThreshold: 272_000, longInput: 5, longOutput: 22.50),
+            Priced(GptXHighTemplate, "gpt-5.4-pro", 2.50, 15, 0.25, longThreshold: 272_000, longInput: 5, longOutput: 22.50),
+            Priced(GptXHighTemplate, "gpt-5.4-mini", 0.75, 4.50, 0.075),
+            Priced(GptXHighTemplate, "gpt-5.4-nano", 0.20, 1.25, 0.02),
+            Priced(GptXHighTemplate, "gpt-5.3", 1.75, 14, 0.175),
+            Priced(GptXHighTemplate, "gpt-5.2", 1.75, 14, 0.175),
+            Priced(GptXHighTemplate, "gpt-5.2-codex", 1.75, 14, 0.175),
+            Priced(GptXHighTemplate, "gpt-5.1", 1.25, 10, 0.125),
+            Priced(Gpt5Template, "gpt-5", 1.25, 10, 0.125),
+            Priced(Gpt5Template, "gpt-5-codex", 1.25, 10, 0.125),
+            Priced(Gpt5Template, "gpt-5-mini", 0.25, 2, 0.025),
+            Priced(Gpt5Template, "gpt-5-nano", 0.05, 0.40, 0.005),
             // 非 reasoning 的 gpt 系列：不声明协议，保持旧兜底（reasoning.effort 由网关决定）
+            Priced(GptPlainTemplate, "gpt-4.1", 2, 8, 0.50),
+            Priced(GptPlainTemplate, "gpt-4.1-mini", 0.40, 1.60, 0.10),
+            Priced(GptPlainTemplate, "gpt-4.1-nano", 0.10, 0.40, 0.025),
+            Priced(GptPlainTemplate, "gpt-4o", 2.50, 10, 1.25),
+            Priced(GptPlainTemplate, "gpt-4o-mini", 0.15, 0.60, 0.075),
             new() { Prefix = "gpt-", Family = ModelFamily.OpenAI },
-            new() { Prefix = "o1", Family = ModelFamily.OpenAI, MinEffort = "low", MaxEffort = "high", SupportsMinimal = false, SupportsNone = false, ReasoningProtocol = ReasoningProtocols.OpenAIEffort },
-            new() { Prefix = "o3", Family = ModelFamily.OpenAI, MinEffort = "low", MaxEffort = "high", SupportsMinimal = false, SupportsNone = false, ReasoningProtocol = ReasoningProtocols.OpenAIEffort },
-            new() { Prefix = "o4", Family = ModelFamily.OpenAI, MinEffort = "low", MaxEffort = "high", SupportsMinimal = false, SupportsNone = false, ReasoningProtocol = ReasoningProtocols.OpenAIEffort },
+            Priced(OSeriesTemplate, "o1", 15, 60, 7.50),
+            Priced(OSeriesTemplate, "o1-mini", 1.10, 4.40, 0.55),
+            Priced(OSeriesTemplate, "o3", 2, 8, 0.50),
+            Priced(OSeriesTemplate, "o3-mini", 1.10, 4.40, 0.275),
+            Priced(OSeriesTemplate, "o4", 0, 0, 0),
+            Priced(OSeriesTemplate, "o4-mini", 1.10, 4.40, 0.275),
 
-            // ── 其他家族：记录家族（协议差异）+ 档位边界，价格/窗口留空 ──
-            new() { Prefix = "gemini", Family = ModelFamily.Gemini, MinEffort = "minimal", MaxEffort = "high", SupportsMinimal = true },
-            new() { Prefix = "deepseek", Family = ModelFamily.DeepSeek, EchoReasoningContent = true, MinEffort = "low", MaxEffort = "high", SupportsMinimal = false },
-            new() { Prefix = "qwen", Family = ModelFamily.Qwen, MinEffort = "low", MaxEffort = "high", SupportsMinimal = false },
-            new() { Prefix = "glm", Family = ModelFamily.Glm, MinEffort = "low", MaxEffort = "high", SupportsMinimal = false },
+            // ── Google Gemini（近似公开价）──
+            Priced(GeminiTemplate, "gemini", 0, 0, 0),
+            Priced(GeminiTemplate, "gemini-4-carbon", 3, 18, 0.30, longThreshold: 200_000, longInput: 6, longOutput: 27),
+            Priced(GeminiTemplate, "gemini-4-argon", 1.50, 10, 0.15, longThreshold: 200_000, longInput: 3, longOutput: 15),
+            Priced(GeminiTemplate, "gemini-4-neon", 0.50, 3, 0.05),
+            Priced(GeminiTemplate, "gemini-4-hydrogen", 0.15, 0.80, 0.015),
+            Priced(GeminiTemplate, "gemini-3.5-pro", 2, 12, 0.20, longThreshold: 200_000, longInput: 4, longOutput: 18),
+            Priced(GeminiTemplate, "gemini-3.1-pro", 2, 12, 0.20, longThreshold: 200_000, longInput: 4, longOutput: 18),
+            Priced(GeminiTemplate, "gemini-3-pro", 2, 12, 0.20, longThreshold: 200_000, longInput: 4, longOutput: 18),
+            Priced(GeminiTemplate, "gemini-3.5-flash", 0.30, 2.50, 0.03),
+            Priced(GeminiTemplate, "gemini-3-flash", 0.30, 2.50, 0.03),
+            Priced(GeminiTemplate, "gemini-2.5-pro", 1.25, 10, 0.125, longThreshold: 200_000, longInput: 2.50, longOutput: 15),
+            Priced(GeminiTemplate, "gemini-2.5-flash", 0.30, 2.50, 0.03),
+            Priced(GeminiTemplate, "gemini-2.5-flash-lite", 0.10, 0.40, 0.01),
+
+            // ── DeepSeek（近似公开价）──
+            Priced(DeepSeekTemplate, "deepseek", 0, 0, 0),
+            Priced(DeepSeekTemplate, "deepseek-v4", 0.55, 2.19, 0.07),
+            Priced(DeepSeekTemplate, "deepseek-v4-pro", 0.55, 2.19, 0.07),
+            Priced(DeepSeekTemplate, "deepseek-v4-flash", 0.14, 0.55, 0.02),
+            Priced(DeepSeekTemplate, "deepseek-v4.1-flash", 0.14, 0.55, 0.02),
+            Priced(DeepSeekTemplate, "deepseek-flash", 0.29, 1.14, 0.006),
+            Priced(DeepSeekTemplate, "deepseek-reasoner", 0.55, 2.19, 0.14),
+            Priced(DeepSeekTemplate, "deepseek-r1", 0.55, 2.19, 0.14),
+            Priced(DeepSeekTemplate, "deepseek-chat", 0.28, 0.42, 0.028),
+            Priced(DeepSeekTemplate, "deepseek-v3", 0.28, 0.42, 0.028),
+
+            // ── Moonshot Kimi（近似公开价）──
+            Priced(KimiTemplate, "kimi-k3.1-pro", 1, 4, 0.15),
+            Priced(KimiTemplate, "kimi-k3-pro", 1, 4, 0.15),
+            Priced(KimiTemplate, "kimi-k3", 0.60, 2.50, 0.10),
+            Priced(KimiTemplate, "kimi-k2.7", 0.60, 2.50, 0.10),
+            Priced(KimiTemplate, "kimi-k2.6", 0.60, 2.50, 0.10),
+            Priced(KimiTemplate, "kimi-k2.5", 0.60, 2.50, 0.10),
+            Priced(KimiTemplate, "kimi-k2", 0.60, 2.50, 0.10),
+
+            // ── Alibaba Qwen（近似公开价）──
+            Priced(QwenTemplate, "qwen", 0, 0, 0),
+            Priced(QwenTemplate, "qwen4-max", 1.20, 6, 0.12),
+            Priced(QwenTemplate, "qwen3.8-max", 1.20, 6, 0.12),
+            Priced(QwenTemplate, "qwen3-max", 1.20, 6, 0.12),
+            Priced(QwenTemplate, "qwen-max", 1.20, 6, 0.12),
+            Priced(QwenTemplate, "qwen3.8-plus", 0.40, 1.20, 0.04, longThreshold: 256_000, longInput: 0.80, longOutput: 2.40),
+            Priced(QwenTemplate, "qwen3.7-plus", 0.40, 1.20, 0.04, longThreshold: 256_000, longInput: 0.80, longOutput: 2.40),
+            Priced(QwenTemplate, "qwen3-plus", 0.40, 1.20, 0.04, longThreshold: 256_000, longInput: 0.80, longOutput: 2.40),
+            Priced(QwenTemplate, "qwen-plus", 0.40, 1.20, 0.04, longThreshold: 256_000, longInput: 0.80, longOutput: 2.40),
+            Priced(QwenTemplate, "qwen3-coder", 0.50, 2, 0.05),
+            Priced(QwenTemplate, "qwen3-coder-plus", 0.50, 2, 0.05),
+            Priced(QwenTemplate, "qwen3.8-flash", 0.05, 0.40, 0.005),
+            Priced(QwenTemplate, "qwen3-flash", 0.05, 0.40, 0.005),
+            Priced(QwenTemplate, "qwen-turbo", 0.05, 0.40, 0.005),
+            Priced(QwenTemplate, "qwen-flash", 0.05, 0.40, 0.005),
+
+            // ── Zhipu GLM（近似公开价）──
+            Priced(GlmTemplate, "glm", 0, 0, 0),
+            Priced(GlmTemplate, "glm-5.3-flashx", 0.37, 1.25, 0.075),
+            Priced(GlmTemplate, "glm-5.3-flash", 0.15, 0.50, 0.03),
+            Priced(GlmTemplate, "glm-5.3", 1, 3.20, 0.20),
+            Priced(GlmTemplate, "glm-5", 1, 3.20, 0.20),
+            Priced(GlmTemplate, "glm-4.7", 0.60, 2.20, 0.11),
+            Priced(GlmTemplate, "glm-4.6", 0.60, 2.20, 0.11),
+            Priced(GlmTemplate, "glm-4.5", 0.60, 2.20, 0.11),
+            Priced(GlmTemplate, "glm-4.5-air", 0.20, 1.10, 0.03),
+            Priced(GlmTemplate, "glm-4-flash", 0.20, 1.10, 0.03),
         };
+
+        private static ModelProfile Priced(
+            ModelProfile template, string prefix, double input, double output, double cacheRead,
+            int longThreshold = 0, double longInput = 0, double longOutput = 0)
+        {
+            var p = template.CloneProfile();
+            p.Prefix = prefix;
+            p.InputPrice = input;
+            p.OutputPrice = output;
+            p.CacheReadPrice = cacheRead;
+            return longThreshold > 0 ? LongContext(p, longThreshold, longInput, longOutput) : p;
+        }
+
+        private static ModelProfile LongContext(ModelProfile profile, int threshold, double longInput, double longOutput)
+        {
+            profile.LongContextThreshold = threshold;
+            profile.LongContextInputPrice = longInput;
+            profile.LongContextOutputPrice = longOutput;
+            return profile;
+        }
 
         private static ModelProfile Claude(
             string prefix, double input, double output, double cacheRead,
@@ -275,11 +433,18 @@ namespace AgentCore.Editor.LLM
         }
 
         /// <summary>
-        /// 查找模型档案（最长前缀匹配，用户覆盖优先）；未命中返回 <see cref="ModelFamily.Unknown"/> 空档案（非 null）。
+        /// 查找用规范键：<see cref="Normalize"/> 后把版本号中的 <c>.</c> 统一为 <c>-</c>
+        /// （<c>openai/gpt-5.4</c> → <c>gpt-5-4</c>，<c>anthropic/claude-sonnet-4.5</c> → <c>claude-sonnet-4-5</c>）。
+        /// 条目前缀与模型名都经此规范化后比较，因此点号与连字符两种写法互相命中。
+        /// </summary>
+        public static string NormalizeForLookup(string modelName) => Normalize(modelName).Replace('.', '-');
+
+        /// <summary>
+        /// 查找模型档案（规范键最长前缀匹配，用户覆盖优先）；未命中返回 <see cref="ModelFamily.Unknown"/> 空档案（非 null）。
         /// </summary>
         public static ModelProfile Lookup(string modelName)
         {
-            var name = Normalize(modelName);
+            var name = NormalizeForLookup(modelName);
             if (name.Length == 0) return Unknown;
 
             var fromOverride = BestMatch(GetOverrides(), name);
@@ -306,17 +471,31 @@ namespace AgentCore.Editor.LLM
             lock (Lock) _overrides = overrides;
         }
 
-        private static ModelProfile BestMatch(List<ModelProfile> entries, string name)
+        private static ModelProfile BestMatch(List<ModelProfile> entries, string canonicalName)
         {
             if (entries == null) return null;
             ModelProfile best = null;
+            var bestLength = -1;
             foreach (var e in entries)
             {
                 if (e == null || string.IsNullOrEmpty(e.Prefix)) continue;
-                if (!name.StartsWith(e.Prefix.ToLowerInvariant(), StringComparison.Ordinal)) continue;
-                if (best == null || e.Prefix.Length > best.Prefix.Length) best = e;
+                var prefix = NormalizeForLookup(e.Prefix);
+                if (!IsPrefixMatch(canonicalName, prefix)) continue;
+                if (prefix.Length > bestLength)
+                {
+                    best = e;
+                    bestLength = prefix.Length;
+                }
             }
             return best;
+        }
+
+        // 以数字结尾的前缀不得吞掉更长的数字：gpt-4.1（gpt-4-1）不命中 gpt-4-1106-preview。
+        private static bool IsPrefixMatch(string name, string prefix)
+        {
+            if (prefix.Length == 0 || !name.StartsWith(prefix, StringComparison.Ordinal)) return false;
+            if (name.Length == prefix.Length) return true;
+            return !(char.IsDigit(prefix[prefix.Length - 1]) && char.IsDigit(name[prefix.Length]));
         }
 
         private static List<ModelProfile> GetOverrides()

@@ -22,7 +22,7 @@ namespace AgentCore.Editor.Tools.Native.Extended
         Description = "Unity Test Runner — run and manage NUnit/UnityTest tests. " +
                       "Actions: list (discover all tests with status), run (execute specific tests or all), run_category (by NUnit category), " +
                       "cancel (abort running tests), get_results (last run results with pass/fail/duration), " +
-                      "create_test (generate test script from template), create_fixture (generate test fixture class). " +
+                      "create_test (generate empty test boilerplate stub), create_test_fixture (generate empty test fixture boilerplate stub — for custom C# scripts, prefer single-shot manage_script(action=\"create\", path=..., content=...)). " +
                       "Supports both EditMode tests (synchronous, no scene) and PlayMode tests (coroutine-based, with scene). " +
                       "USE FOR: running tests to verify changes, checking test results, creating new test files, " +
                       "TDD workflow (write test → implement → verify). " +
@@ -43,7 +43,7 @@ namespace AgentCore.Editor.Tools.Native.Extended
                 ""action"": {
                     ""type"": ""string"",
                     ""enum"": [""list_tests"", ""run_tests"", ""get_results"", ""create_test"", ""cancel"", ""create_test_fixture""],
-                    ""description"": ""Action to perform""
+                    ""description"": ""Action to perform. Note: create_test and create_test_fixture generate empty boilerplate stubs; for custom C# scripts, prefer single-shot manage_script(action='create', path=..., content=...).""
                 },
                 ""mode"": { ""type"": ""string"", ""description"": ""Test mode: edit, play, or all (default: all)"" },
                 ""filter"": { ""type"": ""string"", ""description"": ""Filter string for test names (optional)"" },
@@ -60,7 +60,7 @@ namespace AgentCore.Editor.Tools.Native.Extended
         /// </summary>
         public ToolMetadata Metadata => new ToolMetadata(
             name: "manage_test",
-            description: "Run and manage Unity Test Runner tests (EditMode and PlayMode). Supports listing, running, cancelling tests and creating test scripts/fixtures.",
+            description: "Run and manage Unity Test Runner tests (EditMode and PlayMode). Supports listing, running, cancelling tests and creating empty test boilerplate stubs (for custom C# scripts, prefer single-shot manage_script(action='create', path=..., content=...)).",
             category: "Extended",
             parametersSchema: _parametersSchema,
             requiresMainThread: true

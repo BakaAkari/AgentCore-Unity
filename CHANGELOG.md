@@ -5,6 +5,19 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.24.0] - 2026-11-30
+
+用量与外部活动持久化可靠性加固、流式与估算用量观测补全、`manage_script` 一步创建脚本，以及一键压缩上下文（UI + `/compact`）。
+
+### Added
+- **用量与 MCP 活动跨进程可靠持久化**：`UsageHistoryStore` 升级至 schema v2，通过 `DurableJsonFile` 提供跨进程文件锁、读-合并-写与原子落盘，损坏文件自动备份重建、更高 schema 版本只读保护并防止覆盖；当前会话快照按工作区路径隔离（`SessionsByWorkspace`），每日桶保持跨工程聚合；`ExternalToolActivity` 新增 90 天持久化聚合文件 `{PreferencesFolder}/AgentCore/McpActivityHistory.json`（按审计水位线幂等摄取，不受 `Library/` 清理或审计日志轮转影响），并在存储降级时暴露 `PersistenceDegraded` / `PersistenceWarning`
+- **流式中断用量、本地估算回退与多模型分层计价**：`OpenAICompatibleClient` 与 `AnthropicMessagesClient` 在服务端省略 usage 或流式响应中断/取消时自动记录已观测或本地估算用量（`LlmUsage.IsEstimated`），`VisionLLMClient` 补齐 OpenAI 协议 usage 上报；`ModelRegistry` 补全主流模型家族定价与长上下文分层费率；`ContextUsagePanel`、`DashboardSettingsPage` 与 `ModelAgentSettingsPage` 展示 `≈` 估算标识、详细 tooltip 及非阻断存储降级告警
+- **`manage_script` 一步创建脚本**：`manage_script(action="create", content=...)` 支持在创建时直接写入完整脚本内容并可选触发一次导入，消除原先“先建空模板再整文件覆写”的多余往返与重复域重载；`manage_test`、`manage_ui_toolkit` 与 `TOOLS.md.template` 同步对齐指引
+- **一键压缩上下文与 `/compact` 命令**：`ConversationCompressor` 新增 `CanCompress` 与 `ForceCompressAsync`（返回结构化 `ConversationCompressionResult`，保留原有 70% 自动触发阈值不变），`AgentLoop` 暴露 `CanCompactConversation` 与 `CompactConversationAsync`；`ContextUsagePanel` 顶部新增防折叠穿透压缩胶囊（上下文 ≥65% 琥珀高亮）、内容区新增“立即压缩上下文”按钮与节省统计反馈条，`ChatWindow` 支持输入 `/compact` 触发手动压缩
+- **双语 L10n 与离线 EditMode 测试**：`en-US.json` 与 `zh-CN.json` 同步补齐估算用量、存储降级告警与一键压缩全部文案并保持 100% 键对称；新增 `ConversationCompressionTests.cs` 及扩展 `UsageAndReloadUiTests.cs` 覆盖手动压缩、估算标识、降级告警与面板交互
+
+### Fixed
+- **缓存命中率分母失真修复**：`UsagePeriodSummary` 与 `UsageModelBreakdown` 新增 `CacheKnownInputTokens` 作为缓存命中率分母，混合“有缓存指标”与“未上报缓存指标”的调用时不再把命中率整体拉低或误判为未知
 ## [1.23.0] - 2026-11-24
 
 跨工程 90 天持久化用量统计与全窗口 Domain Reload 状态恢复：LLM 用量历史与外部 MCP 工具活动统计按 1/7/30/90 天维度持久保存，Chat 窗口、Preferences 设置与 VCS / Indexing / Memory / KnowledgeBase 面板在域重载后无缝衔接。

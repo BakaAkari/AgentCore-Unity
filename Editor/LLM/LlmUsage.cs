@@ -48,7 +48,13 @@ namespace AgentCore.Editor.LLM
 
         /// <summary>调用次数（单次调用为 1；累加后为总调用次数）。</summary>
         public int Calls = 1;
+
+        /// <summary>服务端是否上报了缓存命中字段（未上报时命中率显示为未知，而不是 0%）。</summary>
         public bool CacheMetricsKnown;
+
+        /// <summary>用量是否为本地估算（服务端未返回 usage、全零或流在 usage 前中止）。</summary>
+        public bool IsEstimated;
+
         public string CacheStatus => CacheMetricsKnown && TotalInput > 0 ? $"{HitRate * 100f:F1}%" : "unknown";
 
         /// <summary>总输入 token = 全价 + 命中 + 写入。</summary>
@@ -136,6 +142,7 @@ namespace AgentCore.Editor.LLM
         {
             if (later == null) return;
             CacheMetricsKnown |= later.CacheMetricsKnown;
+            IsEstimated |= later.IsEstimated;
             if (later.InputUncached > 0) InputUncached = later.InputUncached;
             if (later.CacheRead > 0) CacheRead = later.CacheRead;
             if (later.CacheWrite > 0) CacheWrite = later.CacheWrite;
@@ -144,11 +151,15 @@ namespace AgentCore.Editor.LLM
             if (!string.IsNullOrEmpty(later.Model)) Model = later.Model;
         }
 
-        /// <summary>把另一份用量累加到本实例（会话/全局账本用）。</summary>
+        /// <summary>
+        /// 把另一份用量累加到本实例。缓存指标与估算标记按"任一调用已知/估算"合并：
+        /// 单次未上报缓存字段的调用不能把整段累计的命中率变成未知。
+        /// </summary>
         public void Add(LlmUsage other)
         {
             if (other == null) return;
-            CacheMetricsKnown = Calls == 0 ? other.CacheMetricsKnown : CacheMetricsKnown && other.CacheMetricsKnown;
+            CacheMetricsKnown = Calls == 0 ? other.CacheMetricsKnown : CacheMetricsKnown || other.CacheMetricsKnown;
+            IsEstimated |= other.IsEstimated;
             InputUncached += other.InputUncached;
             CacheRead += other.CacheRead;
             CacheWrite += other.CacheWrite;
@@ -164,8 +175,9 @@ namespace AgentCore.Editor.LLM
         public string ToLogString()
         {
             var reasoning = Reasoning > 0 ? $" (reasoning={Reasoning})" : string.Empty;
+            var estimated = IsEstimated ? " estimated" : string.Empty;
             return $"in={TotalInput} (uncached={InputUncached} read={CacheRead} write={CacheWrite}) " +
-                   $"out={Output}{reasoning} hit={CacheStatus}";
+                   $"out={Output}{reasoning} hit={CacheStatus}{estimated}";
         }
 
         private static bool IsNumber(JToken token) => token?.Type == JTokenType.Integer;

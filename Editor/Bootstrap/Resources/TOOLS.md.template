@@ -10,6 +10,7 @@
 1. Read current content (manage_script action:read / manage_file action:read_file)
 2. Apply changes (manage_script action:write / manage_file action:write_file)
 3. If C# file: manage_editor action:refresh → read_console action:get_errors → fix if needed → repeat
+- **Creating new C# scripts**: when creating a new C# script with custom code, pass `content` directly to `manage_script(action="create", path=..., content=...)` in one call — never create an empty template and then overwrite it with `write`.
 
 ### Script Modification Triggers Domain Reload
 - After write/create on .cs files, compilation runs automatically.

@@ -2,9 +2,11 @@ using System;
 using System.Collections.Generic;
 using System.IO;
 using System.Net.Http;
+using System.Text;
 using System.Threading;
 using System.Threading.Tasks;
 using AgentCore.Editor.Config;
+using AgentCore.Editor.Core;
 using AgentCore.Editor.Utils;
 using Newtonsoft.Json.Linq;
 
@@ -36,28 +38,78 @@ namespace AgentCore.Editor.LLM.Anthropic
             string reasoningLevelOverride = null)
         {
             var model = ActiveModelConfig.ModelName;
-            using var response = await SendWithRecoveryAsync(messages, tools, stream: false, contentMaxTokens, reasoningLevelOverride, ct);
-            var body = await response.Content.ReadAsStringAsync();
-            JObject json;
-            try { json = JObject.Parse(body); }
-            catch (Exception ex) { throw new InvalidOperationException($"Failed to parse Anthropic response: {ex.Message}\n{body}"); }
+            var ttl1h = ActiveModelConfig.CacheTtl1h;
+            var (response, requestBody) = await SendWithRecoveryAsync(messages, tools, stream: false, contentMaxTokens, reasoningLevelOverride, ct);
 
-            var acc = AnthropicStreamAccumulator.FromMessage(json, model);
-            var message = acc.BuildMessage();
-            UsageLedger.Record(acc.Usage, "anthropic", ActiveModelConfig.CacheTtl1h);
-
-            return new ChatCompletionResponse
+            using (response)
             {
-                Id = json.Value<string>("id"),
-                Object = "chat.completion",
-                Model = acc.Model,
-                Choices = new List<Choice>
+                bool responseReceived = true;
+                bool usageRecorded = false;
+                LlmUsage providerUsage = null;
+                string responseModel = model;
+                string outputText = null;
+                string reasoningText = null;
+                string toolCallsText = null;
+                string body = null;
+
+                try
                 {
-                    new() { Index = 0, Message = message, FinishReason = AnthropicMessageMapper.MapStopReason(acc.StopReason) }
-                },
-                Usage = ToLegacyUsage(acc.Usage),
-                NormalizedUsage = acc.Usage
-            };
+                    body = await response.Content.ReadAsStringAsync();
+                    JObject json;
+                    try { json = JObject.Parse(body); }
+                    catch (Exception ex) { throw new InvalidOperationException($"Failed to parse Anthropic response: {ex.Message}\n{body}"); }
+
+                    // 某些网关会以 HTTP 200 返回 type=error 的拒绝体，不计入用量
+                    if (string.Equals(json.Value<string>("type"), "error", StringComparison.Ordinal))
+                    {
+                        responseReceived = false;
+                    }
+
+                    var acc = AnthropicStreamAccumulator.FromMessage(json, model);
+                    responseModel = !string.IsNullOrEmpty(acc.Model) ? acc.Model : model;
+                    providerUsage = acc.Usage;
+                    var message = acc.BuildMessage();
+                    outputText = message?.Content;
+                    reasoningText = message?.ReasoningContent;
+                    toolCallsText = FormatToolCallsForEstimation(message?.ToolCalls);
+
+                    var finalUsage = FinalizeAndRecordUsage(
+                        responseReceived, ref usageRecorded, providerUsage, responseModel,
+                        requestBody, outputText, reasoningText, toolCallsText,
+                        "anthropic", ttl1h, hasFinalOutputUsage: true);
+                    if (message != null) message.Usage = finalUsage;
+
+                    return new ChatCompletionResponse
+                    {
+                        Id = json.Value<string>("id"),
+                        Object = "chat.completion",
+                        Model = responseModel,
+                        Choices = new List<Choice>
+                        {
+                            new() { Index = 0, Message = message, FinishReason = AnthropicMessageMapper.MapStopReason(acc.StopReason) }
+                        },
+                        Usage = ToLegacyUsage(finalUsage),
+                        NormalizedUsage = finalUsage
+                    };
+                }
+                finally
+                {
+                    if (responseReceived && !usageRecorded)
+                    {
+                        try
+                        {
+                            FinalizeAndRecordUsage(
+                                responseReceived, ref usageRecorded, providerUsage, responseModel,
+                                requestBody, outputText ?? body, reasoningText, toolCallsText,
+                                "anthropic", ttl1h, hasFinalOutputUsage: false);
+                        }
+                        catch (Exception ex)
+                        {
+                            AgentCoreLog.Warning($"[AgentCore] Failed to record fallback Anthropic usage in finally: {ex.Message}");
+                        }
+                    }
+                }
+            }
         }
 
         public async Task<ChatMessage> ChatCompletionStreamAsync(
@@ -69,24 +121,195 @@ namespace AgentCore.Editor.LLM.Anthropic
             string reasoningLevelOverride = null)
         {
             var model = ActiveModelConfig.ModelName;
-            using var response = await SendWithRecoveryAsync(messages, tools, stream: true, contentMaxTokens, reasoningLevelOverride, ct);
-            using var stream = await response.Content.ReadAsStreamAsync();
+            var ttl1h = ActiveModelConfig.CacheTtl1h;
+            var (response, requestBody) = await SendWithRecoveryAsync(messages, tools, stream: true, contentMaxTokens, reasoningLevelOverride, ct);
 
-            var acc = new AnthropicStreamAccumulator(model);
-            await AnthropicSseReader.ReadAsync(stream, evt => acc.Process(evt, onChunk), ct);
+            using (response)
+            {
+                bool responseReceived = true;
+                bool usageRecorded = false;
+                bool sawMessageDeltaUsage = false;
+                var acc = new AnthropicStreamAccumulator(model);
+                var contentBuilder = new StringBuilder();
+                var reasoningBuilder = new StringBuilder();
+                var toolCallsBuilder = new StringBuilder();
 
-            ct.ThrowIfCancellationRequested();
-            if (!acc.Completed)
-                throw new EndOfStreamException("Anthropic stream ended without message_stop.");
+                try
+                {
+                    using var stream = await response.Content.ReadAsStreamAsync();
 
-            UsageLedger.Record(acc.Usage, "anthropic-stream", ActiveModelConfig.CacheTtl1h);
-            return acc.BuildMessage();
+                    await AnthropicSseReader.ReadAsync(stream, evt =>
+                    {
+                        if (evt != null
+                            && string.Equals(evt.Value<string>("type"), "message_delta", StringComparison.Ordinal)
+                            && evt["usage"] is JObject)
+                        {
+                            sawMessageDeltaUsage = true;
+                        }
+
+                        acc.Process(evt, chunk =>
+                        {
+                            switch (chunk.Type)
+                            {
+                                case StreamChunkType.ContentToken:
+                                    contentBuilder.Append(chunk.Content);
+                                    break;
+                                case StreamChunkType.ReasoningToken:
+                                    reasoningBuilder.Append(chunk.ReasoningContent);
+                                    break;
+                                case StreamChunkType.ToolCallDelta:
+                                    if (!string.IsNullOrEmpty(chunk.ToolCallDelta?.Function?.Name))
+                                        toolCallsBuilder.AppendLine(chunk.ToolCallDelta.Function.Name);
+                                    if (!string.IsNullOrEmpty(chunk.ToolCallDelta?.Function?.Arguments))
+                                        toolCallsBuilder.Append(chunk.ToolCallDelta.Function.Arguments);
+                                    break;
+                            }
+                            onChunk?.Invoke(chunk);
+                        });
+                    }, ct);
+
+                    ct.ThrowIfCancellationRequested();
+                    if (!acc.Completed)
+                        throw new EndOfStreamException("Anthropic stream ended without message_stop.");
+
+                    var message = acc.BuildMessage();
+                    var finalUsage = FinalizeAndRecordUsage(
+                        responseReceived, ref usageRecorded, acc.Usage, acc.Model ?? model,
+                        requestBody,
+                        contentBuilder.Length > 0 ? contentBuilder.ToString() : message?.Content,
+                        reasoningBuilder.Length > 0 ? reasoningBuilder.ToString() : message?.ReasoningContent,
+                        toolCallsBuilder.Length > 0 ? toolCallsBuilder.ToString() : FormatToolCallsForEstimation(message?.ToolCalls),
+                        "anthropic-stream", ttl1h, hasFinalOutputUsage: sawMessageDeltaUsage);
+                    if (message != null) message.Usage = finalUsage;
+                    return message;
+                }
+                finally
+                {
+                    if (responseReceived && !usageRecorded)
+                    {
+                        try
+                        {
+                            FinalizeAndRecordUsage(
+                                responseReceived, ref usageRecorded, acc.Usage, acc.Model ?? model,
+                                requestBody,
+                                contentBuilder.Length > 0 ? contentBuilder.ToString() : null,
+                                reasoningBuilder.Length > 0 ? reasoningBuilder.ToString() : null,
+                                toolCallsBuilder.Length > 0 ? toolCallsBuilder.ToString() : null,
+                                "anthropic-stream", ttl1h, hasFinalOutputUsage: sawMessageDeltaUsage);
+                        }
+                        catch (Exception ex)
+                        {
+                            AgentCoreLog.Warning($"[AgentCore] Failed to record fallback Anthropic stream usage in finally: {ex.Message}");
+                        }
+                    }
+                }
+            }
         }
 
         /// <summary>
-        /// 发送请求；对 400 做一次性恢复重试。返回成功响应（调用方 Dispose），失败抛 <see cref="LlmHttpException"/>。
+        /// 归一化本次 Anthropic 调用的最终用量：
+        /// <list type="bullet">
+        ///   <item>未收到任何用量（null 或全零）：基于请求体与已生成输出做全量本地估算（<c>IsEstimated = true</c>）。</item>
+        ///   <item>已收到 <c>message_start</c> 真实输入/缓存用量但缺少最终输出用量（如中途取消/断流未收到 <c>message_delta</c>）：
+        ///     保留真实输入/缓存计数，仅估算缺失的输出/thinking/tool JSON token 并标记 <c>IsEstimated = true</c>。</item>
+        ///   <item>完整返回真实输入与输出：按原值保留（<c>IsEstimated = false</c>）。</item>
+        /// </list>
         /// </summary>
-        private static async Task<HttpResponseMessage> SendWithRecoveryAsync(
+        internal static LlmUsage ResolveUsage(
+            LlmUsage providerUsage,
+            string model,
+            string requestBodyJson,
+            string outputText,
+            string reasoningText = null,
+            string toolCallsText = null,
+            bool hasFinalOutputUsage = true)
+        {
+            int estContent = TokenCounter.EstimateTokens(outputText);
+            int estReasoning = TokenCounter.EstimateTokens(reasoningText);
+            int estTools = TokenCounter.EstimateTokens(toolCallsText);
+            int estOutput = estContent + estReasoning + estTools;
+
+            if (providerUsage == null || providerUsage.IsEmpty)
+            {
+                return new LlmUsage
+                {
+                    Model = model,
+                    InputUncached = TokenCounter.EstimateTokens(requestBodyJson),
+                    Output = estOutput,
+                    Reasoning = estReasoning,
+                    Calls = 1,
+                    CacheMetricsKnown = false,
+                    IsEstimated = true
+                };
+            }
+
+            var resolved = providerUsage.Clone();
+            if (string.IsNullOrEmpty(resolved.Model)) resolved.Model = model;
+
+            if (resolved.TotalInput == 0)
+            {
+                int estInput = TokenCounter.EstimateTokens(requestBodyJson);
+                if (estInput > 0)
+                {
+                    resolved.InputUncached = estInput;
+                    resolved.IsEstimated = true;
+                }
+            }
+
+            bool shouldEstimateOutput = estOutput > 0
+                && (resolved.Output == 0 || (!hasFinalOutputUsage && estOutput > resolved.Output));
+            if (shouldEstimateOutput)
+            {
+                resolved.Output = estOutput;
+                if (resolved.Reasoning == 0 && estReasoning > 0)
+                    resolved.Reasoning = estReasoning;
+                resolved.IsEstimated = true;
+            }
+
+            return resolved;
+        }
+
+        /// <summary>
+        /// 仅在已收到 HTTP 2xx 响应且尚未记账时解析并记录一次用量；防止连接前失败/4xx/5xx 误记以及重复记账。
+        /// </summary>
+        internal static LlmUsage FinalizeAndRecordUsage(
+            bool responseReceived,
+            ref bool usageRecorded,
+            LlmUsage providerUsage,
+            string model,
+            string requestBodyJson,
+            string outputText,
+            string reasoningText,
+            string toolCallsText,
+            string source,
+            bool ttl1h = false,
+            bool hasFinalOutputUsage = true)
+        {
+            if (!responseReceived || usageRecorded) return null;
+            usageRecorded = true;
+            var resolved = ResolveUsage(
+                providerUsage, model, requestBodyJson, outputText, reasoningText, toolCallsText, hasFinalOutputUsage);
+            UsageLedger.Record(resolved, source, ttl1h);
+            return resolved;
+        }
+
+        private static string FormatToolCallsForEstimation(List<ToolCall> toolCalls)
+        {
+            if (toolCalls == null || toolCalls.Count == 0) return null;
+            var sb = new StringBuilder();
+            foreach (var tc in toolCalls)
+            {
+                if (tc?.Function == null) continue;
+                if (!string.IsNullOrEmpty(tc.Function.Name)) sb.AppendLine(tc.Function.Name);
+                if (!string.IsNullOrEmpty(tc.Function.Arguments)) sb.AppendLine(tc.Function.Arguments);
+            }
+            return sb.Length > 0 ? sb.ToString() : null;
+        }
+
+        /// <summary>
+        /// 发送请求；对 400 做一次性恢复重试。返回成功响应与实际发送的请求 JSON（调用方 Dispose），失败抛 <see cref="LlmHttpException"/>。
+        /// </summary>
+        private static async Task<(HttpResponseMessage Response, string RequestBody)> SendWithRecoveryAsync(
             List<ChatMessage> messages, List<ToolDefinition> tools, bool stream,
             int? contentMaxTokens, string reasoningLevelOverride, CancellationToken ct)
         {
@@ -102,8 +325,9 @@ namespace AgentCore.Editor.LLM.Anthropic
             var json = BuildJson(options, messages, tools);
             AgentCoreLog.Debug($"[AgentCore] Anthropic request: {url} model={model} messages={messages?.Count ?? 0} stream={stream}");
 
-            var response = await OpenAIChatTransporter.SendJsonAsync(url, headers, RequestPruningRegistry.ApplyPruning(endpoint, model, json), stream, ct);
-            if (response.IsSuccessStatusCode) return response;
+            var sentBody = RequestPruningRegistry.ApplyPruning(endpoint, model, json);
+            var response = await OpenAIChatTransporter.SendJsonAsync(url, headers, sentBody, stream, ct);
+            if (response.IsSuccessStatusCode) return (response, sentBody);
 
             var errorBody = await response.Content.ReadAsStringAsync();
             int status = (int)response.StatusCode;
@@ -154,8 +378,9 @@ namespace AgentCore.Editor.LLM.Anthropic
 
                 if (retryJson != null)
                 {
-                    response = await OpenAIChatTransporter.SendJsonAsync(url, headers, RequestPruningRegistry.ApplyPruning(endpoint, model, retryJson), stream, ct);
-                    if (response.IsSuccessStatusCode) return response;
+                    var retrySentBody = RequestPruningRegistry.ApplyPruning(endpoint, model, retryJson);
+                    response = await OpenAIChatTransporter.SendJsonAsync(url, headers, retrySentBody, stream, ct);
+                    if (response.IsSuccessStatusCode) return (response, retrySentBody);
                     errorBody = await response.Content.ReadAsStringAsync();
                     failure = LlmHttpException.FromResponse(response, errorBody);
                     response.Dispose();

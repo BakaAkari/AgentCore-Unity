@@ -31,7 +31,17 @@ namespace AgentCore.Editor.LLM
         public bool CostPartial { get; set; }
         public bool CacheMetricsKnown { get; set; }
 
-        public double CacheHitRate => InputTokens > 0 ? (double)CacheReadTokens / InputTokens : 0.0;
+        /// <summary>缓存指标已知调用的总输入 token（命中率分母）。</summary>
+        public long CacheKnownInputTokens { get; set; }
+
+        /// <summary>用量为本地估算的调用次数。</summary>
+        public long EstimatedCallCount { get; set; }
+
+        /// <summary>是否含估算用量的调用。</summary>
+        public bool HasEstimatedCalls => EstimatedCallCount > 0;
+
+        /// <summary>缓存命中率 = 缓存读取 / 缓存指标已知调用的总输入（上限 1.0）。</summary>
+        public double CacheHitRate => UsageLedger.ComputeCacheHitRate(CacheReadTokens, CacheKnownInputTokens, CacheMetricsKnown, InputTokens);
     }
 
     /// <summary>指定时间窗口内的 LLM 用量汇总（含按模型拆解）。</summary>
@@ -49,18 +59,33 @@ namespace AgentCore.Editor.LLM
         public long TotalTokens { get; set; }
         public double CostUsd { get; set; }
         public bool CostPartial { get; set; }
+
+        /// <summary>窗口内是否有任一调用上报了缓存指标（不再因单次未上报调用而整体变为未知）。</summary>
         public bool CacheMetricsKnown { get; set; }
+
+        /// <summary>缓存指标已知调用的总输入 token（命中率分母）。</summary>
+        public long CacheKnownInputTokens { get; set; }
+
+        /// <summary>用量为本地估算的调用次数。</summary>
+        public long EstimatedCallCount { get; set; }
+
+        /// <summary>是否含估算用量的调用（UI 应提示数值为估算）。</summary>
+        public bool HasEstimatedCalls => EstimatedCallCount > 0;
+
         public IReadOnlyList<UsageModelBreakdown> Models { get; set; } = Array.Empty<UsageModelBreakdown>();
 
-        public double CacheHitRate => InputTokens > 0 ? (double)CacheReadTokens / InputTokens : 0.0;
+        /// <summary>缓存命中率 = 缓存读取 / 缓存指标已知调用的总输入（上限 1.0）。</summary>
+        public double CacheHitRate => UsageLedger.ComputeCacheHitRate(CacheReadTokens, CacheKnownInputTokens, CacheMetricsKnown, InputTokens);
     }
 
     /// <summary>
     /// 持久化 LLM 用量账本（支持跨 Domain Reload 与 Editor 重启恢复当前会话及 90 天滚动历史）。
     /// <para>
     /// 所有客户端（OpenAI 兼容 / Anthropic 原生 / Vision）在拿到 usage 后调用 <see cref="Record"/>，
-    /// 账本累计当前会话与当日历史桶并原子持久化到 <c>{PreferencesFolder}/AgentCore/UsageHistory.json</c>，
-    /// 同时通过 <see cref="OnUsageRecorded"/> 与 <see cref="OnChanged"/> 通知 UI。静态、线程安全。
+    /// 账本累计当前工作区会话与当日历史桶，并经 <see cref="UsageHistoryStore"/> 在跨进程锁内合并写入
+    /// <c>{PreferencesFolder}/AgentCore/UsageHistory.json</c>；每日桶整机共享，当前会话按工程隔离。
+    /// 写入失败（锁超时、文件更新版本、损坏且无法备份）时统计保留在内存并在下次成功写入时补写。
+    /// 通过 <see cref="OnUsageRecorded"/> 与 <see cref="OnChanged"/> 通知 UI。静态、线程安全。
     /// </para>
     /// </summary>
     public static class UsageLedger
@@ -70,6 +95,14 @@ namespace AgentCore.Editor.LLM
         private static bool _hydrated;
         private static bool _isTesting;
         private static UsageHistoryData _history = UsageHistoryStore.CreateEmpty();
+        private static UsageSessionSnapshot _currentSession = NewSessionSnapshot(null);
+        private static string _workspaceKey;
+
+        // 尚未成功落盘的每日增量与操作：下次成功写入时合并到最新磁盘内容。
+        private static UsageHistoryData _pending = UsageHistoryStore.CreateEmpty();
+        private static bool _pendingClearDays;
+        private static bool _sessionUnsaved;
+
         private static LlmUsage _session = NewEmpty();
         private static LlmUsage _last;
         private static double _sessionCostUsd;
@@ -84,6 +117,52 @@ namespace AgentCore.Editor.LLM
         /// <summary>当前生效的持久化文件路径（<c>{PreferencesFolder}/AgentCore/UsageHistory.json</c>）。</summary>
         public static string HistoryFilePath => UsageHistoryStore.GetFilePath();
 
+        /// <summary>
+        /// 持久化是否降级：磁盘文件不可写/更高版本/锁超时，或仍有未落盘的统计。降级时统计只在内存中，磁盘文件不会被覆盖。
+        /// </summary>
+        public static bool PersistenceDegraded
+        {
+            get
+            {
+                lock (Lock)
+                {
+                    EnsureHydratedLocked();
+                    return UsageHistoryStore.PersistenceDegraded || HasUnsavedChangesLocked();
+                }
+            }
+        }
+
+        /// <summary>持久化降级原因或损坏文件恢复提示（面向 UI 展示）；无则为 null。</summary>
+        public static string PersistenceWarning
+        {
+            get
+            {
+                lock (Lock)
+                {
+                    EnsureHydratedLocked();
+                    var warning = UsageHistoryStore.PersistenceWarning;
+                    if (!string.IsNullOrEmpty(warning))
+                        return warning;
+                    return HasUnsavedChangesLocked()
+                        ? "Some usage has not been saved to UsageHistory.json yet; it will be merged on the next successful write."
+                        : null;
+                }
+            }
+        }
+
+        /// <summary>当前工作区的会话隔离键（规范化工程路径）。</summary>
+        public static string WorkspaceKey
+        {
+            get
+            {
+                lock (Lock)
+                {
+                    EnsureHydratedLocked();
+                    return _workspaceKey;
+                }
+            }
+        }
+
         /// <summary>当前绑定的会话 ID（未绑定时为 null）。</summary>
         public static string CurrentSessionId
         {
@@ -92,7 +171,7 @@ namespace AgentCore.Editor.LLM
                 lock (Lock)
                 {
                     EnsureHydratedLocked();
-                    return _history.CurrentSession?.SessionId;
+                    return _currentSession?.SessionId;
                 }
             }
         }
@@ -149,15 +228,31 @@ namespace AgentCore.Editor.LLM
             }
         }
 
+        /// <summary>当前会话中用量为本地估算的调用次数。</summary>
+        public static long SessionEstimatedCallCount
+        {
+            get
+            {
+                lock (Lock)
+                {
+                    EnsureHydratedLocked();
+                    return _currentSession?.Totals?.EstimatedCallCount ?? 0;
+                }
+            }
+        }
+
+        /// <summary>当前会话是否含估算用量的调用。</summary>
+        public static bool SessionHasEstimatedCalls => SessionEstimatedCallCount > 0;
+
         /// <summary>
         /// 记录一次调用用量并持久化到历史存储，写一行 Info 日志（含命中率）。
         /// </summary>
         /// <param name="usage">归一化用量</param>
-        /// <param name="source">调用来源标签（日志用，如 "stream" / "anthropic"）</param>
+        /// <param name="source">调用来源标签（日志用，如 "stream" / "anthropic"；以 "vision" 开头的不参与网关探测）</param>
         /// <param name="ttl1h">Anthropic 1h TTL（影响缓存写入计价）</param>
         public static void Record(LlmUsage usage, string source = null, bool ttl1h = false)
         {
-            if (!_isTesting)
+            if (!_isTesting && ShouldObserveGateway(source))
             {
                 try
                 {
@@ -180,7 +275,7 @@ namespace AgentCore.Editor.LLM
             {
                 EnsureHydratedLocked();
 
-                var cur = _history.CurrentSession;
+                var cur = _currentSession;
                 cur.Totals.Add(usage, cost);
                 UsageHistoryStore.AccumulateModelBucket(cur.Models, modelKey, usage, cost);
                 if (!string.IsNullOrWhiteSpace(usage.Model))
@@ -190,10 +285,12 @@ namespace AgentCore.Editor.LLM
                 cur.UpdatedAtUtc = DateTime.UtcNow.ToString("o");
 
                 UsageHistoryStore.AccumulateDailyBucket(_history, dateKey, modelKey, usage, cost);
+                UsageHistoryStore.AccumulateDailyBucket(_pending, dateKey, modelKey, usage, cost);
                 UsageHistoryStore.Prune(_history, localNow.Date);
-                SyncSessionFieldsFromHistoryLocked();
+                _sessionUnsaved = true;
 
-                UsageHistoryStore.SaveAfterRecord(_history, dateKey, modelKey, usage, cost, localNow);
+                PersistLocked();
+                SyncSessionFieldsLocked();
             }
 
             var costText = cost.HasValue ? $" cost=${cost.Value:F4}" : string.Empty;
@@ -204,15 +301,17 @@ namespace AgentCore.Editor.LLM
         }
 
         /// <summary>
-        /// 仅清零当前会话累计并持久化；<strong>不清除</strong> 1d / 7d / 30d / 90d 历史每日桶。
+        /// 仅清零当前工作区的会话累计并持久化；<strong>不清除</strong> 1d / 7d / 30d / 90d 历史每日桶，也不影响其他工程的会话。
         /// </summary>
         public static void ResetSession()
         {
             lock (Lock)
             {
                 EnsureHydratedLocked();
-                ResetSessionCountersLocked(preserveSessionId: true);
-                UsageHistoryStore.Save(_history);
+                _currentSession = NewSessionSnapshot(_currentSession?.SessionId);
+                _sessionUnsaved = true;
+                PersistLocked();
+                SyncSessionFieldsLocked();
             }
 
             RaiseUsageRecorded(null);
@@ -220,7 +319,7 @@ namespace AgentCore.Editor.LLM
         }
 
         /// <summary>
-        /// 绑定当前对话会话 ID：
+        /// 绑定当前工作区的对话会话 ID：
         /// 若与已持久化会话 ID 相同（如 Domain Reload / Editor 重启恢复同一会话），保留当前会话计数不重置；
         /// 若与已持久化会话 ID 不同，则更新为新的会话 ID，并在 <paramref name="resetIfChanged"/> 为 <c>true</c> 时重置会话计数（不影响历史桶）。
         /// </summary>
@@ -231,45 +330,49 @@ namespace AgentCore.Editor.LLM
                 return;
 
             bool didReset = false;
-            bool didChange = false;
 
             lock (Lock)
             {
                 EnsureHydratedLocked();
-                var currentId = _history.CurrentSession.SessionId;
-                if (string.Equals(currentId, normalized, StringComparison.Ordinal))
+                if (string.Equals(_currentSession.SessionId, normalized, StringComparison.Ordinal))
                     return;
-
-                _history.CurrentSession.SessionId = normalized;
-                _history.CurrentSession.UpdatedAtUtc = DateTime.UtcNow.ToString("o");
-                didChange = true;
 
                 if (resetIfChanged)
                 {
-                    ResetSessionCountersLocked(preserveSessionId: true);
+                    _currentSession = NewSessionSnapshot(normalized);
                     didReset = true;
                 }
+                else
+                {
+                    _currentSession.SessionId = normalized;
+                    _currentSession.UpdatedAtUtc = DateTime.UtcNow.ToString("o");
+                }
 
-                UsageHistoryStore.Save(_history);
+                _sessionUnsaved = true;
+                PersistLocked();
+                SyncSessionFieldsLocked();
             }
 
             if (didReset)
                 RaiseUsageRecorded(null);
-            if (didChange)
-                RaiseChanged();
+            RaiseChanged();
         }
 
         /// <summary>
-        /// 显式清空全部 90 天历史桶与当前会话统计并持久化（供设置页“清空历史”按钮调用）。
+        /// 显式清空全部 90 天历史桶（整机）与当前工作区会话统计并持久化（供设置页“清空历史”按钮调用）。
         /// </summary>
         public static void ClearHistory()
         {
             lock (Lock)
             {
-                _history = UsageHistoryStore.CreateEmpty();
-                _hydrated = true;
-                SyncSessionFieldsFromHistoryLocked();
-                UsageHistoryStore.Save(_history);
+                EnsureHydratedLocked();
+                _history.Days.Clear();
+                _pending = UsageHistoryStore.CreateEmpty();
+                _pendingClearDays = true;
+                _currentSession = NewSessionSnapshot(null);
+                _sessionUnsaved = true;
+                PersistLocked();
+                SyncSessionFieldsLocked();
             }
 
             RaiseUsageRecorded(null);
@@ -297,7 +400,7 @@ namespace AgentCore.Editor.LLM
 
                 if (window == UsageWindow.Session)
                 {
-                    var session = _history.CurrentSession;
+                    var session = _currentSession;
                     var totals = session?.Totals ?? new UsageAggregate();
                     return BuildPeriodSummary(
                         UsageWindow.Session,
@@ -369,7 +472,7 @@ namespace AgentCore.Editor.LLM
             if (summary == null || summary.CallCount == 0)
                 return Loc.Tr("contextUsage.llmUsage.none", "暂无调用");
 
-            var cacheText = summary.CacheMetricsKnown && summary.InputTokens > 0
+            var cacheText = summary.CacheMetricsKnown && summary.CacheKnownInputTokens > 0
                 ? $"{summary.CacheHitRate * 100.0:F1}%"
                 : Loc.Tr("contextUsage.cache.unknown", "未知");
 
@@ -396,21 +499,39 @@ namespace AgentCore.Editor.LLM
             return n.ToString();
         }
 
-        /// <summary>测试隔离钩子：注入临时存储路径与可控时钟，并从注入路径重新水合，绝不读写用户真实目录。</summary>
-        internal static void ConfigureForTesting(Func<string> pathProvider, Func<DateTime> localNowProvider)
+        /// <summary>
+        /// 命中率：缓存读 / 缓存已知分母（上限 1.0）。仅当调用方只设置了 <paramref name="cacheMetricsKnown"/>
+        /// 而未提供分母时回落到总输入。
+        /// </summary>
+        internal static double ComputeCacheHitRate(long cacheReadTokens, long cacheKnownInputTokens, bool cacheMetricsKnown, long inputTokens)
+        {
+            var denominator = cacheKnownInputTokens > 0 ? cacheKnownInputTokens : (cacheMetricsKnown ? inputTokens : 0);
+            return denominator > 0 ? Math.Min(1.0, (double)cacheReadTokens / denominator) : 0.0;
+        }
+
+        /// <summary>Vision 调用走独立网关配置，不能用来推断主模型 profile 的网关能力。</summary>
+        internal static bool ShouldObserveGateway(string source) =>
+            string.IsNullOrEmpty(source) || !source.StartsWith("vision", StringComparison.OrdinalIgnoreCase);
+
+        /// <summary>
+        /// 测试隔离钩子：注入临时存储路径、可控时钟与可选的工作区键，并从注入路径重新水合，绝不读写用户真实目录。
+        /// </summary>
+        internal static void ConfigureForTesting(Func<string> pathProvider, Func<DateTime> localNowProvider, Func<string> workspaceKeyProvider = null)
         {
             lock (Lock)
             {
                 _isTesting = true;
                 UsageHistoryStore.FilePathProvider = pathProvider;
                 UsageHistoryStore.LocalNowProvider = localNowProvider;
+                UsageHistoryStore.WorkspaceKeyProvider = workspaceKeyProvider;
                 UsageHistoryStore.ResetTrackingForTesting();
+                ResetPendingLocked();
                 _hydrated = false;
                 EnsureHydratedLocked();
             }
         }
 
-        /// <summary>测试清理钩子：还原默认路径与时钟提供器，下次访问时按需懒加载。</summary>
+        /// <summary>测试清理钩子：还原默认路径、时钟与工作区提供器，下次访问时按需懒加载。</summary>
         internal static void ResetTestingOverrides()
         {
             lock (Lock)
@@ -418,8 +539,13 @@ namespace AgentCore.Editor.LLM
                 _isTesting = false;
                 UsageHistoryStore.FilePathProvider = null;
                 UsageHistoryStore.LocalNowProvider = null;
+                UsageHistoryStore.WorkspaceKeyProvider = null;
                 UsageHistoryStore.ResetTrackingForTesting();
+                DurableJsonFile.LockTimeoutMs = DurableJsonFile.DefaultLockTimeoutMs;
                 _history = UsageHistoryStore.CreateEmpty();
+                _currentSession = NewSessionSnapshot(null);
+                _workspaceKey = null;
+                ResetPendingLocked();
                 _session = NewEmpty();
                 _last = null;
                 _sessionCostUsd = 0;
@@ -433,30 +559,74 @@ namespace AgentCore.Editor.LLM
             if (_hydrated)
                 return;
 
-            _history = UsageHistoryStore.Load();
-            SyncSessionFieldsFromHistoryLocked();
+            var workspaceKey = UsageHistoryStore.GetWorkspaceKey();
+            if (_workspaceKey != null && !string.Equals(_workspaceKey, workspaceKey, StringComparison.Ordinal))
+                _sessionUnsaved = false; // 未落盘的会话属于旧工作区，不能带入新工作区
+            _workspaceKey = workspaceKey;
+            var loaded = UsageHistoryStore.Load();
+
+            if (_pendingClearDays)
+                loaded.Days.Clear();
+            UsageHistoryStore.MergeDays(loaded, _pending.Days);
+
+            // 未落盘的会话以内存为准（降级期间磁盘上的会话已过期）。
+            if (!_sessionUnsaved || _currentSession == null)
+            {
+                _currentSession = loaded.SessionsByWorkspace.TryGetValue(_workspaceKey, out var stored) && stored != null
+                    ? stored
+                    : NewSessionSnapshot(null);
+            }
+            loaded.SessionsByWorkspace[_workspaceKey] = _currentSession;
+
+            _history = loaded;
+            UsageHistoryStore.Prune(_history, UsageHistoryStore.GetLocalNow().Date);
+            SyncSessionFieldsLocked();
             _hydrated = true;
         }
 
-        private static void ResetSessionCountersLocked(bool preserveSessionId)
+        /// <summary>把未落盘的增量、清空操作与本工作区会话合并写入磁盘；失败时保留在内存等待下次写入。</summary>
+        private static void PersistLocked()
         {
-            var sessionId = preserveSessionId ? _history.CurrentSession?.SessionId : null;
-            _history.CurrentSession = new UsageSessionSnapshot
+            var workspaceKey = _workspaceKey ?? UsageHistoryStore.GetWorkspaceKey();
+            var pendingDays = _pending.Days.Select(d => d.Clone()).ToList();
+            var clearDays = _pendingClearDays;
+            var session = _currentSession.Clone();
+
+            var merged = UsageHistoryStore.Mutate(disk =>
             {
-                SessionId = sessionId,
-                Model = null,
-                Totals = new UsageAggregate(),
-                Models = new List<UsageModelBucket>(),
-                LastCall = null,
-                HasLastCall = false,
-                UpdatedAtUtc = DateTime.UtcNow.ToString("o"),
-            };
-            SyncSessionFieldsFromHistoryLocked();
+                if (clearDays)
+                    disk.Days.Clear();
+                UsageHistoryStore.MergeDays(disk, pendingDays);
+                disk.SessionsByWorkspace[workspaceKey] = session;
+            });
+
+            if (merged == null)
+            {
+                _history.SessionsByWorkspace[workspaceKey] = _currentSession;
+                return;
+            }
+
+            ResetPendingLocked();
+            _history = merged;
+            _currentSession = merged.SessionsByWorkspace.TryGetValue(workspaceKey, out var stored) && stored != null
+                ? stored
+                : session;
+            _history.SessionsByWorkspace[workspaceKey] = _currentSession;
         }
 
-        private static void SyncSessionFieldsFromHistoryLocked()
+        private static bool HasUnsavedChangesLocked() =>
+            _sessionUnsaved || _pendingClearDays || (_pending?.Days?.Count ?? 0) > 0;
+
+        private static void ResetPendingLocked()
         {
-            var cur = _history.CurrentSession;
+            _pending = UsageHistoryStore.CreateEmpty();
+            _pendingClearDays = false;
+            _sessionUnsaved = false;
+        }
+
+        private static void SyncSessionFieldsLocked()
+        {
+            var cur = _currentSession;
             var totals = cur?.Totals;
             if (totals == null || totals.CallCount == 0)
             {
@@ -477,6 +647,7 @@ namespace AgentCore.Editor.LLM
                 Model = cur.Model,
                 Calls = ClampToInt(totals.CallCount),
                 CacheMetricsKnown = totals.CacheMetricsKnown,
+                IsEstimated = totals.HasEstimatedCalls,
             };
             _last = cur.HasLastCall && cur.LastCall != null ? cur.LastCall.ToLlmUsage() : null;
             _sessionCostUsd = totals.CostUsd;
@@ -506,6 +677,8 @@ namespace AgentCore.Editor.LLM
                 CostUsd = totals.CostUsd,
                 CostPartial = totals.CostPartial,
                 CacheMetricsKnown = totals.CacheMetricsKnown,
+                CacheKnownInputTokens = totals.CacheKnownInputTokens,
+                EstimatedCallCount = totals.EstimatedCallCount,
                 Models = models ?? Array.Empty<UsageModelBreakdown>(),
             };
         }
@@ -536,6 +709,8 @@ namespace AgentCore.Editor.LLM
                     CostUsd = bucket.Totals.CostUsd,
                     CostPartial = bucket.Totals.CostPartial,
                     CacheMetricsKnown = bucket.Totals.CacheMetricsKnown,
+                    CacheKnownInputTokens = bucket.Totals.CacheKnownInputTokens,
+                    EstimatedCallCount = bucket.Totals.EstimatedCallCount,
                 });
             }
 
@@ -545,6 +720,17 @@ namespace AgentCore.Editor.LLM
                 .ThenBy(m => m.Model, StringComparer.OrdinalIgnoreCase)
                 .ToList();
         }
+
+        private static UsageSessionSnapshot NewSessionSnapshot(string sessionId) => new UsageSessionSnapshot
+        {
+            SessionId = sessionId,
+            Model = null,
+            Totals = new UsageAggregate(),
+            Models = new List<UsageModelBucket>(),
+            LastCall = null,
+            HasLastCall = false,
+            UpdatedAtUtc = DateTime.UtcNow.ToString("o"),
+        };
 
         private static int ClampToInt(long value)
         {

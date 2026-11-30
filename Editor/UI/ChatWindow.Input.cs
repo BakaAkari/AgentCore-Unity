@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using AgentCore.Editor.Core;
 using AgentCore.Editor.Utils;
 using UnityEngine;
@@ -53,6 +53,12 @@ namespace AgentCore.Editor.UI
 
         #region 用户操作
 
+        internal static bool IsCompactSlashCommand(string text)
+        {
+            return !string.IsNullOrWhiteSpace(text)
+                && string.Equals(text.Trim(), "/compact", StringComparison.OrdinalIgnoreCase);
+        }
+
         /// <summary>
         /// 发送按钮点击处理。
         /// 获取输入文本，清空输入框，添加用户消息气泡，调用 AgentLoop 发送消息。
@@ -82,6 +88,17 @@ namespace AgentCore.Editor.UI
                     _inputField.Focus();
                     return;
                 }
+            }
+
+            // v1.24.0: /compact 斜杠命令（纯文本、无附图、非 ask_user / clarification 等待态）
+            if (!hasImage && !_askUserActive
+                && (_agentLoop == null || _agentLoop.CurrentState != AgentState.WaitingForClarification)
+                && IsCompactSlashCommand(text))
+            {
+                _inputField.value = "";
+                _inputField.Focus();
+                OnCompactContextRequested();
+                return;
             }
 
             if (_agentLoop == null)

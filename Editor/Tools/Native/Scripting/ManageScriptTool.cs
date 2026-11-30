@@ -21,7 +21,7 @@ namespace AgentCore.Editor.Tools.Native.Scripting
     /// </summary>
     [AgentTool("manage_script",
         Description = "Read, write, create, and delete C# script files (.cs). Also provides code analysis capabilities. " +
-            "Actions: read (get file content), write (overwrite entire file or specific section), create (from template or content), " +
+            "Actions: read (get file content), write (overwrite entire file or specific section), create (create a new script — pass 'content' directly for custom code in a single call; omit 'content' only when you specifically want an empty boilerplate template), " +
             "delete, list (find scripts by path/pattern), get_info (class structure), analyze (API usage/dependencies), " +
             "find_references (where a type/method is used), add_method/add_field (inject code into existing class). " +
             "TRIGGERS DOMAIN RELOAD: write/create/delete on .cs files causes Unity to recompile. Wait for compilation before continuing. " +
@@ -53,7 +53,7 @@ namespace AgentCore.Editor.Tools.Native.Scripting
                 },
                 ""content"": {
                     ""type"": ""string"",
-                    ""description"": ""Script content for write action""
+                    ""description"": ""Script content for write or create action. When creating a new script with custom code, pass 'content' directly in action='create' to create it in a single call; omit 'content' only when you specifically want an empty boilerplate template.""
                 },
                 ""create_directory"": {
                     ""type"": ""boolean"",
@@ -66,7 +66,7 @@ namespace AgentCore.Editor.Tools.Native.Scripting
                 ""template"": {
                     ""type"": ""string"",
                     ""enum"": [""monobehaviour"", ""scriptableobject"", ""editor"", ""editorwindow"", ""custom_editor"", ""plain""],
-                    ""description"": ""Script template type for create action (default: 'monobehaviour')""
+                    ""description"": ""Script template type for create action when 'content' is omitted (default: 'monobehaviour'). Ignored when non-empty 'content' is provided.""
                 },
                 ""namespace"": {
                     ""type"": ""string"",
@@ -143,7 +143,7 @@ namespace AgentCore.Editor.Tools.Native.Scripting
 
         public ToolMetadata Metadata => new ToolMetadata(
             name: "manage_script",
-            description: "Manage C# scripts — read, write, create, delete, list, get info, analyze API, find references, add methods/fields, search content",
+            description: "Manage C# scripts — read, write, create (pass 'content' directly for custom scripts in a single call; omit only for an empty boilerplate template), delete, list, get info, analyze API, find references, add methods/fields, search content",
             category: "Scripting",
             parametersSchema: _parametersSchema,
             requiresMainThread: true
@@ -294,13 +294,24 @@ namespace AgentCore.Editor.Tools.Native.Scripting
             // Infer class name from filename
             var fileName = Path.GetFileNameWithoutExtension(path);
             var className = ToolHelpers.GetOptionalString(parameters, "class_name", fileName);
-            var template = ToolHelpers.GetOptionalString(parameters, "template", "monobehaviour").ToLowerInvariant();
-            var namespaceName = ToolHelpers.GetOptionalString(parameters, "namespace");
+            var providedContent = ToolHelpers.GetOptionalString(parameters, "content", null);
+            var usedContent = !string.IsNullOrWhiteSpace(providedContent);
 
-            var content = GenerateTemplate(className, template, namespaceName);
-            if (content == null)
-                return ToolResponse.Fail(
-                    $"Unknown template: '{template}'. Valid templates: monobehaviour, scriptableobject, editor, editorwindow, custom_editor, plain");
+            string content;
+            string template = null;
+            if (usedContent)
+            {
+                content = providedContent;
+            }
+            else
+            {
+                template = ToolHelpers.GetOptionalString(parameters, "template", "monobehaviour").ToLowerInvariant();
+                var namespaceName = ToolHelpers.GetOptionalString(parameters, "namespace");
+                content = GenerateTemplate(className, template, namespaceName);
+                if (content == null)
+                    return ToolResponse.Fail(
+                        $"Unknown template: '{template}'. Valid templates: monobehaviour, scriptableobject, editor, editorwindow, custom_editor, plain");
+            }
 
             ToolHelpers.EnsureDirectoryExists(fullPath);
             AtomicFile.WriteAllText(fullPath, content);
@@ -309,12 +320,21 @@ namespace AgentCore.Editor.Tools.Native.Scripting
             // 只保留必需的单文件 ForceUpdate 导入。
             AssetDatabase.ImportAsset(path, ImportAssetOptions.ForceUpdate);
 
-            return ToolResponse.OkWithData(new JObject
+            var data = new JObject
             {
                 ["path"] = path,
                 ["className"] = className,
-                ["template"] = template
-            }, $"Created script from '{template}' template: {path}");
+                ["source"] = usedContent ? "content" : "template"
+            };
+            if (usedContent)
+                data["bytes"] = System.Text.Encoding.UTF8.GetByteCount(content);
+            else
+                data["template"] = template;
+
+            var message = usedContent
+                ? $"Created script from content: {path}"
+                : $"Created script from '{template}' template: {path}";
+            return ToolResponse.OkWithData(data, message);
         }
 
         private ToolResponse HandleDelete(JObject parameters)

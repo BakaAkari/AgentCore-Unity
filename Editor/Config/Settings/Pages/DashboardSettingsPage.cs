@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Globalization;
 using System.IO;
 using System.Linq;
@@ -65,7 +65,8 @@ namespace AgentCore.Editor.Config.Settings.Pages
         }
 
         /// <summary>
-        /// v1.23.0+: 持久化 LLM 用量统计（1d / 7d / 30d / 90d）与外部 MCP 工具活动卡片。
+        /// v1.23.0+ / v1.24.0+: 持久化 LLM 用量统计（1d / 7d / 30d / 90d）与外部 MCP 工具活动卡片，
+        /// 含估算调用（≈）标记及存储降级告警。
         /// </summary>
         private static void DrawUsageStatisticsCard(AgentCoreSettingsContext context)
         {
@@ -81,6 +82,17 @@ namespace AgentCore.Editor.Config.Settings.Pages
                     var s30 = UsageLedger.GetWindowSummary(UsageWindow.Days30);
                     var s90 = UsageLedger.GetWindowSummary(UsageWindow.Days90);
 
+                    if (UsageLedger.PersistenceDegraded)
+                    {
+                        EditorGUILayout.HelpBox(
+                            Loc.Tr(
+                                "settings.dashboard.usage.persistenceDegraded",
+                                "LLM usage storage is degraded (in-memory only until writable): {0}",
+                                UsageLedger.PersistenceWarning ?? string.Empty),
+                            MessageType.Warning);
+                        EditorGUILayout.Space(4);
+                    }
+
                     // ── Multi-window LLM summary table ──
                     EditorGUILayout.LabelField(
                         Loc.Tr("settings.dashboard.usage.llmHeader", "LLM Usage"),
@@ -91,6 +103,18 @@ namespace AgentCore.Editor.Config.Settings.Pages
                     DrawUsageTableRow(Loc.Tr("settings.dashboard.usage.window7d", "7 Days"), s7);
                     DrawUsageTableRow(Loc.Tr("settings.dashboard.usage.window30d", "30 Days"), s30);
                     DrawUsageTableRow(Loc.Tr("settings.dashboard.usage.window90d", "90 Days"), s90);
+
+                    if ((s1?.HasEstimatedCalls ?? false)
+                        || (s7?.HasEstimatedCalls ?? false)
+                        || (s30?.HasEstimatedCalls ?? false)
+                        || (s90?.HasEstimatedCalls ?? false))
+                    {
+                        EditorGUILayout.LabelField(
+                            Loc.Tr(
+                                "settings.dashboard.usage.estimatedCaption",
+                                "≈ Indicates one or more calls in that period used local token estimation (provider omitted usage or stream was interrupted)."),
+                            EditorStyles.wordWrappedMiniLabel);
+                    }
 
                     EditorGUILayout.Space(6);
 
@@ -151,6 +175,17 @@ namespace AgentCore.Editor.Config.Settings.Pages
                     var ext7 = ExternalToolActivity.GetWindowStats(ActivityWindow.Days7);
                     var ext30 = ExternalToolActivity.GetWindowStats(ActivityWindow.Days30);
                     var ext90 = ExternalToolActivity.GetWindowStats(ActivityWindow.Days90);
+
+                    if (ExternalToolActivity.PersistenceDegraded)
+                    {
+                        EditorGUILayout.HelpBox(
+                            Loc.Tr(
+                                "settings.dashboard.usage.mcpPersistenceDegraded",
+                                "External MCP activity history storage is degraded (in-memory only until writable): {0}",
+                                ExternalToolActivity.PersistenceWarning ?? string.Empty),
+                            MessageType.Warning);
+                        EditorGUILayout.Space(4);
+                    }
 
                     EditorGUILayout.BeginHorizontal();
                     EditorGUILayout.LabelField(
@@ -261,25 +296,42 @@ namespace AgentCore.Editor.Config.Settings.Pages
             EditorGUILayout.EndHorizontal();
         }
 
+        internal static string FormatUsageRowTokens(UsagePeriodSummary summary)
+        {
+            if (summary == null || summary.CallCount <= 0)
+                return "-";
+
+            var prefix = summary.HasEstimatedCalls ? "≈" : string.Empty;
+            return $"{prefix}{UsageLedger.FormatTokens(summary.TotalTokens)} ({UsageLedger.FormatTokens(summary.InputTokens)} / {UsageLedger.FormatTokens(summary.OutputTokens)} / {UsageLedger.FormatTokens(summary.CacheReadTokens)})";
+        }
+
+        private static string FormatEstimatedTooltip(long estimatedCallCount)
+        {
+            return Loc.Tr(
+                "contextUsage.estimated.tooltip",
+                "Contains {0} locally estimated call(s) (provider omitted usage or stream was interrupted).",
+                Math.Max(1L, estimatedCallCount));
+        }
+
         private static void DrawUsageTableRow(string periodLabel, UsagePeriodSummary summary)
         {
             var calls = summary?.CallCount ?? 0;
             var activeDays = summary?.ActiveDays ?? 0;
-            var tokensText = calls > 0
-                ? $"{UsageLedger.FormatTokens(summary.TotalTokens)} ({UsageLedger.FormatTokens(summary.InputTokens)} / {UsageLedger.FormatTokens(summary.OutputTokens)} / {UsageLedger.FormatTokens(summary.CacheReadTokens)})"
-                : "-";
-            var cacheText = calls > 0 && summary.CacheMetricsKnown && summary.InputTokens > 0
+            var hasEstimated = summary?.HasEstimatedCalls ?? false;
+            var estTooltip = hasEstimated ? FormatEstimatedTooltip(summary.EstimatedCallCount) : string.Empty;
+            var tokensText = FormatUsageRowTokens(summary);
+            var cacheText = calls > 0 && summary.CacheMetricsKnown && (summary.CacheKnownInputTokens > 0 || summary.InputTokens > 0)
                 ? string.Format(CultureInfo.InvariantCulture, "{0:F1}%", summary.CacheHitRate * 100.0)
                 : "-";
-            var costText = FormatCost(summary?.CostUsd ?? 0.0, summary?.CostPartial ?? false, calls);
+            var costText = FormatCost(summary?.CostUsd ?? 0.0, summary?.CostPartial ?? false, calls, hasEstimated);
 
             EditorGUILayout.BeginHorizontal();
             EditorGUILayout.LabelField(periodLabel, EditorStyles.miniLabel, GUILayout.Width(76));
             EditorGUILayout.LabelField(calls.ToString(CultureInfo.InvariantCulture), EditorStyles.miniLabel, GUILayout.Width(50));
             EditorGUILayout.LabelField(activeDays.ToString(CultureInfo.InvariantCulture), EditorStyles.miniLabel, GUILayout.Width(42));
-            EditorGUILayout.LabelField(tokensText, EditorStyles.miniLabel, GUILayout.MinWidth(140));
+            EditorGUILayout.LabelField(new GUIContent(tokensText, estTooltip), EditorStyles.miniLabel, GUILayout.MinWidth(140));
             EditorGUILayout.LabelField(cacheText, EditorStyles.miniLabel, GUILayout.Width(56));
-            EditorGUILayout.LabelField(costText, EditorStyles.miniLabel, GUILayout.Width(72));
+            EditorGUILayout.LabelField(new GUIContent(costText, estTooltip), EditorStyles.miniLabel, GUILayout.Width(72));
             EditorGUILayout.EndHorizontal();
         }
 
@@ -296,18 +348,20 @@ namespace AgentCore.Editor.Config.Settings.Pages
         private static void DrawModelBreakdownRow(UsageModelBreakdown model)
         {
             if (model == null) return;
-            var tokenText = $"{UsageLedger.FormatTokens(model.TotalTokens)} ({UsageLedger.FormatTokens(model.InputTokens)}/{UsageLedger.FormatTokens(model.OutputTokens)})";
-            var costText = FormatCost(model.CostUsd, model.CostPartial, model.CallCount);
+            var estPrefix = model.HasEstimatedCalls ? "≈" : string.Empty;
+            var estTooltip = model.HasEstimatedCalls ? FormatEstimatedTooltip(model.EstimatedCallCount) : string.Empty;
+            var tokenText = $"{estPrefix}{UsageLedger.FormatTokens(model.TotalTokens)} ({UsageLedger.FormatTokens(model.InputTokens)}/{UsageLedger.FormatTokens(model.OutputTokens)})";
+            var costText = FormatCost(model.CostUsd, model.CostPartial, model.CallCount, model.HasEstimatedCalls);
 
             EditorGUILayout.BeginHorizontal();
             EditorGUILayout.LabelField(model.Model ?? "unknown", EditorStyles.miniLabel, GUILayout.MinWidth(130));
             EditorGUILayout.LabelField(model.CallCount.ToString(CultureInfo.InvariantCulture), EditorStyles.miniLabel, GUILayout.Width(50));
-            EditorGUILayout.LabelField(tokenText, EditorStyles.miniLabel, GUILayout.Width(100));
-            EditorGUILayout.LabelField(costText, EditorStyles.miniLabel, GUILayout.Width(72));
+            EditorGUILayout.LabelField(new GUIContent(tokenText, estTooltip), EditorStyles.miniLabel, GUILayout.Width(100));
+            EditorGUILayout.LabelField(new GUIContent(costText, estTooltip), EditorStyles.miniLabel, GUILayout.Width(72));
             EditorGUILayout.EndHorizontal();
         }
 
-        private static string FormatCost(double costUsd, bool costPartial, long callCount)
+        internal static string FormatCost(double costUsd, bool costPartial, long callCount, bool isEstimated = false)
         {
             if (callCount <= 0)
                 return "-";
@@ -316,10 +370,11 @@ namespace AgentCore.Editor.Config.Settings.Pages
                 var value = costUsd >= 1.0
                     ? costUsd.ToString("F2", CultureInfo.InvariantCulture)
                     : costUsd.ToString("F4", CultureInfo.InvariantCulture);
-                return $"${value}{(costPartial ? "+" : string.Empty)}";
+                var estPrefix = isEstimated ? "≈" : string.Empty;
+                return $"{estPrefix}${value}{(costPartial ? "+" : string.Empty)}";
             }
 
-            return costPartial ? Loc.Tr("contextUsage.cost.notAvailable", "N/A") : "$0";
+            return costPartial ? Loc.Tr("contextUsage.cost.notAvailable", "N/A") : (isEstimated ? "≈$0" : "$0");
         }
 
         private static string FormatSuccessRate(ActivityWindowStats stats)

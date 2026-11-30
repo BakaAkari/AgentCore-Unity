@@ -7,6 +7,7 @@ using AgentCore.Editor.Config;
 using AgentCore.Editor.Config.Settings;
 using AgentCore.Editor.Config.Settings.Pages;
 using AgentCore.Editor.Core;
+using AgentCore.Editor.Core.Compression;
 using AgentCore.Editor.L10n;
 using AgentCore.Editor.LLM;
 using AgentCore.Editor.UI;
@@ -15,14 +16,17 @@ using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 using NUnit.Framework;
 using UnityEditor;
+using UnityEngine.UIElements;
 
 namespace AgentCore.Tests.Editor.UI
 {
     /// <summary>
-    /// v1.23.0 EditMode tests for persistent usage UI (<see cref="ContextUsagePanel"/>,
-    /// <see cref="ModelAgentSettingsPage"/>), external MCP activity stats (<see cref="ExternalActivityWindow"/>),
-    /// Domain Reload state persistence (<see cref="ChatWindow"/>, <see cref="AgentCoreSettingsState"/>,
-    /// <see cref="AgentCoreSettingsProvider"/>), and L10n parity.
+    /// v1.23.0 / v1.24.0 EditMode tests for persistent usage UI (<see cref="ContextUsagePanel"/>,
+    /// <see cref="DashboardSettingsPage"/>, <see cref="ModelAgentSettingsPage"/>), external MCP activity stats
+    /// (<see cref="ExternalActivityWindow"/>), one-click context compaction controls, reliability indicators
+    /// (estimated calls &amp; degraded persistence warnings), Domain Reload state persistence
+    /// (<see cref="ChatWindow"/>, <see cref="AgentCoreSettingsState"/>, <see cref="AgentCoreSettingsProvider"/>),
+    /// and L10n parity.
     /// All tests run with strictly isolated temp paths, EditorPrefs keys, and SessionState keys.
     /// </summary>
     [TestFixture]
@@ -88,7 +92,8 @@ namespace AgentCore.Tests.Editor.UI
             int cacheWrite = 0,
             int output = 0,
             int reasoning = 0,
-            bool cacheKnown = true)
+            bool cacheKnown = true,
+            bool isEstimated = false)
         {
             return new LlmUsage
             {
@@ -100,6 +105,7 @@ namespace AgentCore.Tests.Editor.UI
                 Reasoning = reasoning,
                 Calls = 1,
                 CacheMetricsKnown = cacheKnown,
+                IsEstimated = isEstimated,
             };
         }
 
@@ -180,6 +186,157 @@ namespace AgentCore.Tests.Editor.UI
             restoredPanel.SetSelectedWindow(UsageWindow.Today);
             StringAssert.Contains("claude-sonnet-4-6", restoredPanel.SecondaryValueText);
             Assert.IsFalse(string.IsNullOrWhiteSpace(restoredPanel.HeaderUsageText));
+        }
+
+        [Test]
+        public void ContextUsagePanel_AndSettingsPages_ShowEstimatedIndicatorWhenCallsEstimated()
+        {
+            // Non-estimated call should NOT show ≈ prefix on session usage or dashboard token cell
+            UsageLedger.Record(MakeUsage("claude-sonnet-4-6", inputUncached: 1000, output: 500, isEstimated: false), "test");
+
+            var panel = new ContextUsagePanel(TestContextWindowPrefKey, TestContextCollapsedPrefKey);
+            Assert.IsFalse(panel.LlmUsageValueText.StartsWith("≈", StringComparison.Ordinal));
+            Assert.IsTrue(string.IsNullOrEmpty(panel.LlmUsageTooltip));
+            Assert.IsFalse(DashboardSettingsPage.FormatUsageRowTokens(UsageLedger.GetWindowSummary(UsageWindow.Today)).StartsWith("≈", StringComparison.Ordinal));
+            Assert.IsFalse(ModelAgentSettingsPage.FormatSessionUsageDisplay().StartsWith("≈", StringComparison.Ordinal));
+
+            // Record an estimated call -> ≈ prefix + tooltip appear across Session, Today, Dashboard, and ModelAgentSettingsPage
+            UsageLedger.Record(MakeUsage("claude-sonnet-4-6", inputUncached: 1500, output: 300, cacheKnown: false, isEstimated: true), "stream-aborted");
+
+            panel.RefreshUsageNow();
+            StringAssert.StartsWith("≈", panel.LlmUsageValueText);
+            StringAssert.StartsWith("≈", panel.HeaderUsageText);
+            StringAssert.StartsWith("≈", panel.SecondaryValueText);
+            Assert.IsFalse(string.IsNullOrWhiteSpace(panel.LlmUsageTooltip));
+            Assert.IsFalse(string.IsNullOrWhiteSpace(panel.HeaderUsageTooltip));
+
+            panel.SetSelectedWindow(UsageWindow.Today);
+            StringAssert.StartsWith("≈", panel.LlmUsageValueText);
+            StringAssert.StartsWith("≈", panel.HeaderUsageText);
+            Assert.IsFalse(string.IsNullOrWhiteSpace(panel.LlmUsageTooltip));
+
+            var todaySummary = UsageLedger.GetWindowSummary(UsageWindow.Today);
+            Assert.IsTrue(todaySummary.HasEstimatedCalls);
+            StringAssert.StartsWith("≈", DashboardSettingsPage.FormatUsageRowTokens(todaySummary));
+            StringAssert.StartsWith("≈", DashboardSettingsPage.FormatCost(0.0123, costPartial: false, callCount: 1, isEstimated: true));
+            StringAssert.StartsWith("≈", ModelAgentSettingsPage.FormatSessionUsageDisplay());
+            StringAssert.Contains("≈", ModelAgentSettingsPage.FormatMultiWindowUsageSummary());
+        }
+
+        [Test]
+        public void ContextUsagePanel_DegradedPersistenceWarning_HiddenByDefaultAndVisibleWhenDegraded()
+        {
+            var panel = new ContextUsagePanel(TestContextWindowPrefKey, TestContextCollapsedPrefKey);
+            Assert.IsFalse(UsageLedger.PersistenceDegraded);
+            Assert.AreEqual(DisplayStyle.None, panel.PersistenceWarningBanner.style.display.value);
+
+            // Write a higher-schema file to trigger read-only degraded persistence without overwriting
+            File.WriteAllText(_usageHistoryPath, "{\"version\": 999, \"days\": [], \"sessionsByWorkspace\": {}}", new UTF8Encoding(false));
+            UsageLedger.ReloadFromDisk();
+            UsageLedger.Record(MakeUsage("claude-sonnet-4-6", inputUncached: 500, output: 100), "test");
+
+            Assert.IsTrue(UsageLedger.PersistenceDegraded);
+            Assert.IsFalse(string.IsNullOrWhiteSpace(UsageLedger.PersistenceWarning));
+
+            panel.RefreshUsageNow();
+            Assert.AreEqual(DisplayStyle.Flex, panel.PersistenceWarningBanner.style.display.value);
+            Assert.IsFalse(string.IsNullOrWhiteSpace(panel.PersistenceWarningLabel.text));
+            Assert.AreEqual(UsageLedger.PersistenceWarning, panel.PersistenceWarningBanner.tooltip);
+        }
+
+        [Test]
+        public void ContextUsagePanel_CompactControls_StatesFeedbackAndHeaderClickNoCollapseToggle()
+        {
+            var panel = new ContextUsagePanel(TestContextWindowPrefKey, TestContextCollapsedPrefKey);
+            Assert.IsTrue(panel.IsCollapsed);
+
+            int compactRequests = 0;
+            panel.CompactRequested += () => compactRequests++;
+
+            // Disabled by default: clicking header compact button neither fires event nor toggles collapse
+            Assert.IsFalse(panel.HeaderCompactButton.enabledSelf);
+            Assert.IsFalse(panel.ContentCompactButton.enabledSelf);
+            Assert.IsFalse(panel.DispatchHeaderClickForTest(panel.HeaderCompactButton));
+            Assert.AreEqual(0, compactRequests);
+            Assert.IsTrue(panel.IsCollapsed);
+
+            // Enable compaction + low usage (< 65%)
+            panel.UpdateDisplay(new ContextBudgetInfo { UsagePercentage = 0.40f, CurrentTokens = 4000, AvailableTokens = 10000, MaxTokens = 12000 });
+            panel.SetCompactState(canCompact: true, isCompressing: false);
+            Assert.IsTrue(panel.HeaderCompactButton.enabledSelf);
+            Assert.IsTrue(panel.ContentCompactButton.enabledSelf);
+            Assert.IsFalse(panel.HeaderCompactButton.ClassListContains(ContextUsagePanel.CompactWarnClassName));
+
+            // Clicking header compact button fires CompactRequested WITHOUT toggling collapse
+            Assert.IsFalse(panel.DispatchHeaderClickForTest(panel.HeaderCompactButton));
+            Assert.AreEqual(1, compactRequests);
+            Assert.IsTrue(panel.IsCollapsed, "Clicking the header compact pill must NOT toggle panel collapse.");
+
+            // Clicking header outside compact button toggles collapse normally
+            Assert.IsTrue(panel.DispatchHeaderClickForTest(null));
+            Assert.IsFalse(panel.IsCollapsed);
+
+            // High usage (>= 65%) applies amber warn class
+            panel.UpdateDisplay(new ContextBudgetInfo { UsagePercentage = 0.72f, CurrentTokens = 7200, AvailableTokens = 10000, MaxTokens = 12000 });
+            Assert.IsTrue(panel.HeaderCompactButton.ClassListContains(ContextUsagePanel.CompactWarnClassName));
+            Assert.IsTrue(panel.ContentCompactButton.ClassListContains(ContextUsagePanel.CompactWarnClassName));
+
+            // Busy / compressing state disables buttons and must NOT be clobbered by UpdateDisplay or RefreshL10n
+            panel.SetCompactState(canCompact: false, isCompressing: true);
+            string busyHeaderText = panel.HeaderCompactButton.text;
+            Assert.IsFalse(panel.HeaderCompactButton.enabledSelf);
+            Assert.IsFalse(panel.ContentCompactButton.enabledSelf);
+            Assert.IsFalse(panel.HeaderCompactButton.ClassListContains(ContextUsagePanel.CompactWarnClassName));
+
+            panel.UpdateDisplay(new ContextBudgetInfo { UsagePercentage = 0.80f, CurrentTokens = 8000, AvailableTokens = 10000, MaxTokens = 12000 });
+            panel.RefreshL10n();
+            Assert.IsTrue(panel.IsCompressingState);
+            Assert.IsFalse(panel.HeaderCompactButton.enabledSelf);
+            Assert.AreEqual(busyHeaderText, panel.HeaderCompactButton.text);
+
+            // Feedback display (success -> error -> cleared)
+            Assert.AreEqual(DisplayStyle.None, panel.CompactFeedbackLabel.style.display.value);
+            panel.ShowCompactFeedback("Compacted 6 messages", isError: false);
+            Assert.AreEqual(DisplayStyle.Flex, panel.CompactFeedbackLabel.style.display.value);
+            Assert.AreEqual("Compacted 6 messages", panel.CompactFeedbackLabel.text);
+            Assert.IsFalse(panel.CompactFeedbackLabel.ClassListContains("context-usage-panel__compact-feedback--error"));
+
+            panel.ShowCompactFeedback("Not enough messages", isError: true);
+            Assert.IsTrue(panel.CompactFeedbackLabel.ClassListContains("context-usage-panel__compact-feedback--error"));
+
+            panel.ShowCompactFeedback(null);
+            Assert.AreEqual(DisplayStyle.None, panel.CompactFeedbackLabel.style.display.value);
+        }
+
+        [Test]
+        public void ChatWindow_CompactSlashCommand_AndFeedbackFormatting()
+        {
+            Assert.IsTrue(ChatWindow.IsCompactSlashCommand("/compact"));
+            Assert.IsTrue(ChatWindow.IsCompactSlashCommand("/COMPACT"));
+            Assert.IsTrue(ChatWindow.IsCompactSlashCommand("  /compact  "));
+            Assert.IsFalse(ChatWindow.IsCompactSlashCommand("/compact extra"));
+            Assert.IsFalse(ChatWindow.IsCompactSlashCommand("compact"));
+            Assert.IsFalse(ChatWindow.IsCompactSlashCommand(""));
+            Assert.IsFalse(ChatWindow.IsCompactSlashCommand(null));
+
+            var ok = ConversationCompressionResult.Succeeded(
+                removedMessageCount: 8,
+                originalTokens: 12000,
+                summaryTokens: 2000,
+                previousTotalTokens: 20000,
+                newTotalTokens: 10000);
+            var okText = ChatWindow.FormatCompactFeedback(ok, out var okIsError);
+            Assert.IsFalse(okIsError);
+            StringAssert.Contains("8", okText);
+            StringAssert.Contains("20.0K", okText);
+            StringAssert.Contains("10.0K", okText);
+
+            var skipped = ConversationCompressionResult.NotCompressed(
+                ConversationCompressionStatus.NotEnoughMessages,
+                "too few");
+            var skipText = ChatWindow.FormatCompactFeedback(skipped, out var skipIsError);
+            Assert.IsTrue(skipIsError);
+            Assert.IsFalse(string.IsNullOrWhiteSpace(skipText));
         }
 
         #endregion
@@ -494,6 +651,26 @@ namespace AgentCore.Tests.Editor.UI
                 "contextUsage.reasoning.inline",
                 "contextUsage.cost.inline",
                 "contextUsage.cost.notAvailable",
+                "contextUsage.estimated.tooltip",
+                "contextUsage.estimated.lastCallTooltip",
+                "contextUsage.persistenceDegraded.banner",
+                "contextUsage.compact.header",
+                "contextUsage.compact.headerWarn",
+                "contextUsage.compact.button",
+                "contextUsage.compact.compressingShort",
+                "contextUsage.compact.compressing",
+                "contextUsage.compact.hint",
+                "contextUsage.compact.tooltipReady",
+                "contextUsage.compact.tooltipWarn",
+                "contextUsage.compact.disabledNotInitialized",
+                "contextUsage.compact.disabledBusy",
+                "contextUsage.compact.disabledNotEnough",
+                "contextUsage.compact.resultSuccess",
+                "contextUsage.compact.resultSkippedNotEnough",
+                "contextUsage.compact.resultSkippedBusy",
+                "contextUsage.compact.resultSkippedNotInitialized",
+                "contextUsage.compact.resultCancelled",
+                "contextUsage.compact.resultFailed",
                 "extActivity.windowTitle",
                 "extActivity.runningSummary",
                 "extActivity.recentCalls",
@@ -543,10 +720,14 @@ namespace AgentCore.Tests.Editor.UI
                 "settings.dashboard.usage.col.cost",
                 "settings.dashboard.usage.col.model",
                 "settings.dashboard.usage.col.modelTokens",
+                "settings.dashboard.usage.estimatedCaption",
+                "settings.dashboard.usage.persistenceDegraded",
+                "settings.dashboard.usage.mcpPersistenceDegraded",
                 "settings.model.resetSessionUsage",
                 "settings.model.resetSessionUsageTooltip",
                 "settings.model.usageHistory",
                 "settings.model.usageHistoryHint",
+                "settings.model.usageEstimatedTooltip",
             };
 
             foreach (var key in requiredKeys)

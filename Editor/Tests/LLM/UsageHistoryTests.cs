@@ -291,19 +291,246 @@ namespace AgentCore.Tests.Editor.LLM
         [Test]
         public void CorruptedJsonFile_RecoversGracefullyWithoutThrowing()
         {
-            File.WriteAllText(_historyPath, "{ this is not valid json !!!");
+            const string garbage = "{ this is not valid json !!!";
+            File.WriteAllText(_historyPath, garbage);
 
             Assert.DoesNotThrow(() => UsageLedger.ReloadFromDisk());
             Assert.AreEqual(0, UsageLedger.Session.Calls);
             Assert.AreEqual(0L, UsageLedger.GetWindowSummary(UsageWindow.Days90).CallCount);
-            Assert.IsTrue(File.Exists(_historyPath + ".corrupt"), "Corrupted file should be backed up before fresh start");
+
+            var backups = CorruptBackups();
+            Assert.AreEqual(1, backups.Length, "Corrupted file should be backed up to a unique timestamped path");
+            Assert.AreEqual(garbage, File.ReadAllText(backups[0]));
+            Assert.IsFalse(UsageLedger.PersistenceDegraded, "A successful backup allows a clean restart");
+            StringAssert.Contains("corrupt", UsageLedger.PersistenceWarning);
 
             // 恢复后可正常继续记录并持久化
             UsageLedger.Record(MakeUsage("claude-sonnet-4-6", inputUncached: 300, output: 100));
             UsageLedger.ReloadFromDisk();
             Assert.AreEqual(1L, UsageLedger.GetWindowSummary(UsageWindow.Today).CallCount);
             Assert.AreEqual(400L, UsageLedger.GetWindowSummary(UsageWindow.Today).TotalTokens);
+            Assert.AreEqual(1, CorruptBackups().Length, "Recovered file must not be backed up again on later writes");
         }
+
+        [Test]
+        public void CorruptedJsonFile_RepeatedCorruption_NeverOverwritesExistingBackups()
+        {
+            File.WriteAllText(_historyPath, "first-corruption");
+            UsageLedger.ReloadFromDisk();
+            File.WriteAllText(_historyPath, "[\"second-corruption\"]");
+            UsageLedger.ReloadFromDisk();
+
+            var contents = CorruptBackups().Select(File.ReadAllText).OrderBy(s => s, StringComparer.Ordinal).ToArray();
+            CollectionAssert.AreEqual(new[] { "[\"second-corruption\"]", "first-corruption" }, contents);
+        }
+
+        [Test]
+        public void HigherSchemaVersionFile_IsReadOnly_StatsStayInMemory()
+        {
+            const string newer = "{\"version\": 99, \"futureField\": {\"x\": 1}, \"days\": []}";
+            File.WriteAllText(_historyPath, newer);
+
+            UsageLedger.ReloadFromDisk();
+            Assert.IsTrue(UsageLedger.PersistenceDegraded);
+            StringAssert.Contains("newer", UsageLedger.PersistenceWarning);
+
+            UsageLedger.Record(MakeUsage("claude-sonnet-4-6", inputUncached: 1000, output: 100));
+            UsageLedger.BindSession("s-1");
+            UsageLedger.ResetSession();
+            UsageLedger.Record(MakeUsage("claude-sonnet-4-6", inputUncached: 500, output: 50));
+
+            Assert.AreEqual(newer, File.ReadAllText(_historyPath), "A newer-schema file must never be overwritten");
+            Assert.AreEqual(0, CorruptBackups().Length, "A newer-schema file is not corrupt and must not be backed up");
+            Assert.AreEqual(1, UsageLedger.Session.Calls);
+            Assert.AreEqual(2L, UsageLedger.GetWindowSummary(UsageWindow.Today).CallCount);
+        }
+
+        [Test]
+        public void LockTimeout_DegradesToMemory_ThenFlushesPendingOnceLockIsFree()
+        {
+            UsageLedger.Record(MakeUsage("claude-sonnet-4-6", inputUncached: 100, output: 10));
+            var before = File.ReadAllText(_historyPath);
+
+            DurableJsonFile.LockTimeoutMs = 50;
+            using (new FileStream(_historyPath + ".lock", FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None))
+            {
+                UsageLedger.Record(MakeUsage("claude-sonnet-4-6", inputUncached: 200, output: 20));
+
+                Assert.IsTrue(UsageLedger.PersistenceDegraded);
+                Assert.IsFalse(string.IsNullOrEmpty(UsageLedger.PersistenceWarning));
+                Assert.AreEqual(before, File.ReadAllText(_historyPath), "Locked file must not be touched");
+                Assert.AreEqual(2, UsageLedger.Session.Calls);
+                Assert.AreEqual(2L, UsageLedger.GetWindowSummary(UsageWindow.Today).CallCount);
+            }
+
+            UsageLedger.Record(MakeUsage("claude-sonnet-4-6", inputUncached: 300, output: 30));
+            Assert.IsFalse(UsageLedger.PersistenceDegraded);
+            Assert.IsNull(UsageLedger.PersistenceWarning);
+
+            UsageLedger.ReloadFromDisk();
+            Assert.AreEqual(3L, UsageLedger.GetWindowSummary(UsageWindow.Today).CallCount);
+            Assert.AreEqual(660L, UsageLedger.GetWindowSummary(UsageWindow.Today).TotalTokens);
+            Assert.AreEqual(3, UsageLedger.Session.Calls);
+        }
+
+        [Test]
+        public void EveryWrite_MergesConcurrentEditorWrites_WithoutLossOrDoubleCount()
+        {
+            UsageLedger.Record(MakeUsage("claude-sonnet-4-6", inputUncached: 1000, output: 100));
+
+            // 另一个 Unity Editor 进程在本进程不知情时写入同一文件
+            var today = UsageHistoryStore.FormatLocalDate(_now);
+            UsageHistoryStore.Mutate(disk =>
+                UsageHistoryStore.AccumulateDailyBucket(disk, today, "gpt-5.4", MakeUsage("gpt-5.4", inputUncached: 2000, output: 200), 0.01));
+
+            // 旧实现中 ResetSession / BindSession 会整体覆盖文件，丢失另一进程的调用
+            UsageLedger.ResetSession();
+            UsageLedger.BindSession("session-after-merge", resetIfChanged: true);
+            Assert.AreEqual(2L, UsageLedger.GetWindowSummary(UsageWindow.Today).CallCount);
+
+            UsageLedger.Record(MakeUsage("claude-sonnet-4-6", inputUncached: 500, output: 50));
+            Assert.AreEqual(3L, UsageLedger.GetWindowSummary(UsageWindow.Today).CallCount);
+
+            var raw = UsageHistoryStore.Load();
+            var day = raw.Days.Single(d => d.Date == today);
+            Assert.AreEqual(3L, day.Totals.CallCount);
+            Assert.AreEqual(3850L, day.Totals.TotalTokens);
+            Assert.AreEqual(2, day.Models.Count);
+
+            // Save 使用合并快照：陈旧快照不会抹掉更新的磁盘计数
+            var stale = UsageHistoryStore.CreateEmpty();
+            Assert.IsTrue(UsageHistoryStore.Save(stale));
+            Assert.AreEqual(3L, UsageHistoryStore.Load().Days.Single(d => d.Date == today).Totals.CallCount);
+        }
+
+        [Test]
+        public void SessionsAreIsolatedPerWorkspace_WhileDailyBucketsAggregateMachineWide()
+        {
+            var workspace = "e:/projects/alpha";
+            UsageLedger.ConfigureForTesting(() => _historyPath, () => _now, () => workspace);
+
+            UsageLedger.BindSession("alpha-session");
+            UsageLedger.Record(MakeUsage("claude-sonnet-4-6", inputUncached: 1000, output: 100));
+            UsageLedger.Record(MakeUsage("claude-sonnet-4-6", inputUncached: 1000, output: 100));
+
+            // 切到共享同一 UsageHistory.json 的 Project B
+            workspace = "e:/projects/beta";
+            UsageLedger.ReloadFromDisk();
+            Assert.IsNull(UsageLedger.CurrentSessionId);
+            Assert.AreEqual(0L, UsageLedger.GetWindowSummary(UsageWindow.Session).CallCount);
+            Assert.AreEqual(2L, UsageLedger.GetWindowSummary(UsageWindow.Today).CallCount);
+
+            UsageLedger.BindSession("beta-session", resetIfChanged: true);
+            UsageLedger.Record(MakeUsage("gpt-5.4", inputUncached: 500, output: 50));
+            UsageLedger.ResetSession();
+
+            // 回到 Project A：B 的 Reset/Bind 不得清零或污染 A 的会话
+            workspace = "e:/projects/alpha";
+            UsageLedger.ReloadFromDisk();
+            Assert.AreEqual("alpha-session", UsageLedger.CurrentSessionId);
+            Assert.AreEqual(2L, UsageLedger.GetWindowSummary(UsageWindow.Session).CallCount);
+            Assert.AreEqual(2200L, UsageLedger.GetWindowSummary(UsageWindow.Session).TotalTokens);
+            Assert.AreEqual(3L, UsageLedger.GetWindowSummary(UsageWindow.Today).CallCount);
+
+            workspace = "e:/projects/beta";
+            UsageLedger.ReloadFromDisk();
+            Assert.AreEqual("beta-session", UsageLedger.CurrentSessionId);
+            Assert.AreEqual(0L, UsageLedger.GetWindowSummary(UsageWindow.Session).CallCount);
+        }
+
+        [Test]
+        public void LegacyV1File_MigratesCurrentSessionAndCacheKnownDenominator()
+        {
+            var today = UsageHistoryStore.FormatLocalDate(_now);
+            var v1 = "{\"version\":1,\"currentSession\":{\"sessionId\":\"legacy-session\",\"model\":\"claude-sonnet-4-6\"," +
+                     "\"totals\":{\"callCount\":2,\"inputTokens\":4000,\"outputTokens\":100,\"cacheReadTokens\":3000,\"totalTokens\":4100,\"cacheMetricsKnown\":true},\"models\":[]}," +
+                     "\"days\":[{\"date\":\"" + today + "\",\"totals\":{\"callCount\":2,\"inputTokens\":4000,\"outputTokens\":100,\"cacheReadTokens\":3000,\"totalTokens\":4100,\"cacheMetricsKnown\":true},\"models\":[]}]}";
+            File.WriteAllText(_historyPath, v1);
+
+            UsageLedger.ReloadFromDisk();
+            Assert.AreEqual("legacy-session", UsageLedger.CurrentSessionId);
+            Assert.AreEqual(2, UsageLedger.Session.Calls);
+
+            var todaySummary = UsageLedger.GetWindowSummary(UsageWindow.Today);
+            Assert.IsTrue(todaySummary.CacheMetricsKnown);
+            Assert.AreEqual(4000L, todaySummary.CacheKnownInputTokens);
+            Assert.AreEqual(0.75, todaySummary.CacheHitRate, 1e-9);
+
+            // 第一次写入后升级为 v2：遗留 currentSession 移入当前工作区
+            UsageLedger.Record(MakeUsage("claude-sonnet-4-6", inputUncached: 100, output: 10));
+            var json = Newtonsoft.Json.Linq.JObject.Parse(File.ReadAllText(_historyPath));
+            Assert.AreEqual(UsageHistoryStore.CurrentVersion, (int)json["version"]);
+            Assert.IsNull(json["currentSession"]);
+            Assert.AreEqual("legacy-session", (string)json["sessionsByWorkspace"][UsageLedger.WorkspaceKey]["sessionId"]);
+        }
+
+        [Test]
+        public void CacheHitRate_UsesOnlyCacheKnownCallsAsDenominator()
+        {
+            UsageLedger.Record(MakeUsage("claude-sonnet-4-6", inputUncached: 1000, cacheRead: 3000, output: 10, cacheKnown: true));
+            UsageLedger.Record(MakeUsage("my-local-llama", inputUncached: 10_000, output: 10, cacheKnown: false));
+
+            foreach (var window in new[] { UsageWindow.Session, UsageWindow.Today, UsageWindow.Days90 })
+            {
+                var summary = UsageLedger.GetWindowSummary(window);
+                Assert.IsTrue(summary.CacheMetricsKnown, window.ToString());
+                Assert.AreEqual(4000L, summary.CacheKnownInputTokens, window.ToString());
+                Assert.AreEqual(14_000L, summary.InputTokens, window.ToString());
+                Assert.AreEqual(0.75, summary.CacheHitRate, 1e-9, window.ToString());
+            }
+
+            StringAssert.Contains("75.0%", UsageLedger.FormatWindowSummary(UsageWindow.Days90));
+
+            var llama = UsageLedger.GetWindowSummary(UsageWindow.Today).Models.Single(m => m.Model == "my-local-llama");
+            Assert.IsFalse(llama.CacheMetricsKnown);
+            Assert.AreEqual(0.0, llama.CacheHitRate);
+
+            UsageLedger.ReloadFromDisk();
+            Assert.AreEqual(0.75, UsageLedger.GetWindowSummary(UsageWindow.Days90).CacheHitRate, 1e-9);
+            Assert.IsTrue(UsageLedger.Session.CacheMetricsKnown);
+        }
+
+        [Test]
+        public void EstimatedUsage_IsTrackedPerWindowSessionAndModel_AndSurvivesReload()
+        {
+            UsageLedger.Record(MakeUsage("claude-sonnet-4-6", inputUncached: 1000, output: 100));
+            Assert.IsFalse(UsageLedger.SessionHasEstimatedCalls);
+            Assert.IsFalse(UsageLedger.GetWindowSummary(UsageWindow.Today).HasEstimatedCalls);
+
+            var estimated = MakeUsage("claude-sonnet-4-6", inputUncached: 800, output: 80, cacheKnown: false);
+            estimated.IsEstimated = true;
+            UsageLedger.Record(estimated);
+
+            UsageLedger.ReloadFromDisk();
+            Assert.IsTrue(UsageLedger.SessionHasEstimatedCalls);
+            Assert.AreEqual(1L, UsageLedger.SessionEstimatedCallCount);
+            Assert.IsTrue(UsageLedger.Session.IsEstimated);
+            Assert.IsTrue(UsageLedger.Last.IsEstimated);
+
+            var today = UsageLedger.GetWindowSummary(UsageWindow.Today);
+            Assert.AreEqual(1L, today.EstimatedCallCount);
+            Assert.IsTrue(today.HasEstimatedCalls);
+            Assert.AreEqual(1L, today.Models.Single().EstimatedCallCount);
+            Assert.AreEqual(1L, UsageLedger.GetWindowSummary(UsageWindow.Session).EstimatedCallCount);
+
+            UsageLedger.ResetSession();
+            Assert.IsFalse(UsageLedger.SessionHasEstimatedCalls);
+            Assert.IsTrue(UsageLedger.GetWindowSummary(UsageWindow.Days7).HasEstimatedCalls);
+        }
+
+        [Test]
+        public void VisionSources_SkipGatewayDiscovery_OtherSourcesObserve()
+        {
+            Assert.IsFalse(UsageLedger.ShouldObserveGateway("vision"));
+            Assert.IsFalse(UsageLedger.ShouldObserveGateway("vision-openai"));
+            Assert.IsFalse(UsageLedger.ShouldObserveGateway("Vision-Anthropic"));
+            Assert.IsTrue(UsageLedger.ShouldObserveGateway("openai-stream"));
+            Assert.IsTrue(UsageLedger.ShouldObserveGateway("anthropic"));
+            Assert.IsTrue(UsageLedger.ShouldObserveGateway(null));
+        }
+
+        private string[] CorruptBackups() =>
+            Directory.GetFiles(_tempDir, "UsageHistory.corrupt.*.json");
 
         [Test]
         public void BindSession_PreservesOnSameId_AndResetsOnlyWhenRequestedOnChange()

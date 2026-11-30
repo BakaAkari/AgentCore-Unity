@@ -4,6 +4,7 @@ using System.Net.Http;
 using System.Threading;
 using System.Threading.Tasks;
 using AgentCore.Editor.Config;
+using AgentCore.Editor.Core;
 using AgentCore.Editor.Utils;
 using Newtonsoft.Json.Linq;
 
@@ -24,6 +25,9 @@ namespace AgentCore.Editor.LLM
     /// </summary>
     public static class VisionLLMClient
     {
+        /// <summary>视觉模型未返回 usage 时每张图片的默认输入 token 估算值。</summary>
+        internal const int EstimatedTokensPerImage = 768;
+
         /// <summary>
         /// 分析一张图片，返回视觉模型的文字描述。
         /// </summary>
@@ -45,10 +49,11 @@ namespace AgentCore.Editor.LLM
             var endpoint = VisionModelConfig.Endpoint;
             var model = VisionModelConfig.ModelName;
             var apiKey = VisionModelConfig.ApiKey;
+            var promptText = prompt ?? "Describe this image in detail.";
 
             // v1.17.0: Anthropic 端点（按 host 自动识别）走 Messages API 的 image 块
             if (ActiveModelConfig.ResolveApiFormat(new ProviderProfile { endpoint = endpoint }) == ApiFormats.Anthropic)
-                return await AnalyzeImageAnthropicAsync(endpoint, model, apiKey, imageBase64DataUrl, prompt, ct);
+                return await AnalyzeImageAnthropicAsync(endpoint, model, apiKey, imageBase64DataUrl, promptText, ct);
 
             // OpenAI 多模态消息: content 为数组, 含 image_url + text 两部分。
             var request = new JObject
@@ -66,7 +71,7 @@ namespace AgentCore.Editor.LLM
                                 ["type"] = "image_url",
                                 ["image_url"] = new JObject { ["url"] = imageBase64DataUrl }
                             },
-                            new JObject { ["type"] = "text", ["text"] = prompt ?? "Describe this image in detail." }
+                            new JObject { ["type"] = "text", ["text"] = promptText }
                         }
                     }
                 },
@@ -109,8 +114,13 @@ namespace AgentCore.Editor.LLM
                     throw new InvalidOperationException($"Failed to parse vision response:\n{responseBody}");
                 }
 
+                JObject raw = null;
+                try { raw = JObject.Parse(responseBody); } catch { /* 已成功反序列化，raw 仅用于扩展字段 */ }
                 var msg = result.GetMessage();
                 var text = msg?.Content;
+                var responseModel = !string.IsNullOrEmpty(result.Model) ? result.Model : model;
+                RecordOpenAIVisionUsage(raw?["usage"] as JObject, responseModel, promptText, text, imageCount: 1);
+
                 if (string.IsNullOrWhiteSpace(text))
                 {
                     // 视觉模型正常应只返回文本; 若出 reasoning-only 或空, 如实提示而非返回空串。
@@ -127,6 +137,7 @@ namespace AgentCore.Editor.LLM
             if (!TryParseDataUrl(dataUrl, out var mediaType, out var base64))
                 throw new ArgumentException("Anthropic vision requires a base64 data URL (data:image/...;base64,...).", nameof(dataUrl));
 
+            var promptText = prompt ?? "Describe this image in detail.";
             var request = new JObject
             {
                 ["model"] = model,
@@ -143,7 +154,7 @@ namespace AgentCore.Editor.LLM
                                 ["type"] = "image",
                                 ["source"] = new JObject { ["type"] = "base64", ["media_type"] = mediaType, ["data"] = base64 }
                             },
-                            new JObject { ["type"] = "text", ["text"] = prompt ?? "Describe this image in detail." }
+                            new JObject { ["type"] = "text", ["text"] = promptText }
                         }
                     }
                 }
@@ -158,11 +169,97 @@ namespace AgentCore.Editor.LLM
                 throw new HttpRequestException($"Vision API error: HTTP {(int)response.StatusCode} {response.ReasonPhrase}\n{responseBody}");
 
             var acc = Anthropic.AnthropicStreamAccumulator.FromMessage(JObject.Parse(responseBody), model);
-            if (acc.Usage != null) UsageLedger.Record(acc.Usage, "vision");
             var text = acc.BuildMessage()?.Content;
+            var responseModel = !string.IsNullOrEmpty(acc.Model) ? acc.Model : model;
+            RecordAnthropicVisionUsage(acc.Usage, responseModel, promptText, text, imageCount: 1);
+
             if (string.IsNullOrWhiteSpace(text))
                 throw new InvalidOperationException("Vision model returned empty text content.");
             return text;
+        }
+
+        /// <summary>解析 OpenAI 兼容视觉响应的 usage；缺失或全零时回退为本地估算（<c>IsEstimated = true</c>）。</summary>
+        internal static LlmUsage ResolveOpenAIVisionUsage(
+            JObject usageJson,
+            string model,
+            string prompt,
+            string outputText,
+            int imageCount = 1)
+        {
+            var parsed = LlmUsage.FromOpenAI(usageJson, model);
+            if (parsed != null && !parsed.IsEmpty)
+            {
+                if (string.IsNullOrEmpty(parsed.Model)) parsed.Model = model;
+                return parsed;
+            }
+
+            return EstimateVisionUsage(model, prompt, outputText, imageCount);
+        }
+
+        /// <summary>解析 Anthropic 视觉响应的 usage；缺失或全零时回退为本地估算（<c>IsEstimated = true</c>）。</summary>
+        internal static LlmUsage ResolveAnthropicVisionUsage(
+            LlmUsage providerUsage,
+            string model,
+            string prompt,
+            string outputText,
+            int imageCount = 1)
+        {
+            if (providerUsage != null && !providerUsage.IsEmpty)
+            {
+                var resolved = providerUsage.Clone();
+                if (string.IsNullOrEmpty(resolved.Model)) resolved.Model = model;
+                return resolved;
+            }
+
+            return EstimateVisionUsage(model, prompt, outputText, imageCount);
+        }
+
+        /// <summary>基于提示词文本、图片数量（每张约 768 token）与输出文本估算视觉调用用量。</summary>
+        internal static LlmUsage EstimateVisionUsage(
+            string model,
+            string prompt,
+            string outputText,
+            int imageCount = 1)
+        {
+            int clampedImages = Math.Max(0, imageCount);
+            int inputTokens = TokenCounter.EstimateTokens(prompt) + clampedImages * EstimatedTokensPerImage;
+            int outputTokens = TokenCounter.EstimateTokens(outputText);
+
+            return new LlmUsage
+            {
+                Model = model,
+                InputUncached = inputTokens,
+                Output = outputTokens,
+                Calls = 1,
+                CacheMetricsKnown = false,
+                IsEstimated = true
+            };
+        }
+
+        /// <summary>解析/估算 OpenAI 视觉用量并以 <c>"vision-openai"</c> 来源写入 <see cref="UsageLedger"/>。</summary>
+        internal static LlmUsage RecordOpenAIVisionUsage(
+            JObject usageJson,
+            string model,
+            string prompt,
+            string outputText,
+            int imageCount = 1)
+        {
+            var usage = ResolveOpenAIVisionUsage(usageJson, model, prompt, outputText, imageCount);
+            UsageLedger.Record(usage, "vision-openai");
+            return usage;
+        }
+
+        /// <summary>解析/估算 Anthropic 视觉用量并以 <c>"vision"</c> 来源写入 <see cref="UsageLedger"/>。</summary>
+        internal static LlmUsage RecordAnthropicVisionUsage(
+            LlmUsage providerUsage,
+            string model,
+            string prompt,
+            string outputText,
+            int imageCount = 1)
+        {
+            var usage = ResolveAnthropicVisionUsage(providerUsage, model, prompt, outputText, imageCount);
+            UsageLedger.Record(usage, "vision");
+            return usage;
         }
 
         /// <summary>解析 <c>data:&lt;media&gt;;base64,&lt;data&gt;</c>。</summary>

@@ -16,9 +16,12 @@ namespace AgentCore.Tests.Editor.MCP
     [TestFixture]
     public class ExternalActivityPersistenceTests
     {
+        private const string WorkspaceKey = "e:/projects/ext-activity-tests";
+
         private string _tempDir;
         private string _rotatedAuditPath;
         private string _auditPath;
+        private string _historyPath;
         private DateTime _now;
 
         [SetUp]
@@ -28,17 +31,27 @@ namespace AgentCore.Tests.Editor.MCP
             Directory.CreateDirectory(_tempDir);
             _rotatedAuditPath = Path.Combine(_tempDir, "audit.1.jsonl");
             _auditPath = Path.Combine(_tempDir, "audit.jsonl");
+            _historyPath = Path.Combine(_tempDir, "McpActivityHistory.json");
             _now = new DateTime(2026, 11, 24, 15, 0, 0, DateTimeKind.Local);
 
+            Configure();
+        }
+
+        /// <summary>（重新）注入隔离路径；再次调用等同于模拟 Domain Reload / Editor 重启（内存状态全部丢弃）。</summary>
+        private void Configure()
+        {
             ExternalToolActivity.ConfigureForTesting(
                 () => new[] { _rotatedAuditPath, _auditPath },
-                () => _now);
+                () => _now,
+                () => _historyPath,
+                () => WorkspaceKey);
         }
 
         [TearDown]
         public void TearDown()
         {
             ExternalToolActivity.ResetTestingOverrides();
+            AgentCore.Editor.LLM.DurableJsonFile.LockTimeoutMs = AgentCore.Editor.LLM.DurableJsonFile.DefaultLockTimeoutMs;
             if (!string.IsNullOrEmpty(_tempDir) && Directory.Exists(_tempDir))
             {
                 try { Directory.Delete(_tempDir, true); } catch { /* ignore temp cleanup failure */ }
@@ -251,6 +264,187 @@ namespace AgentCore.Tests.Editor.MCP
 
             Assert.AreEqual(ExternalToolActivity.Capacity, ExternalToolActivity.Snapshot().Count);
             Assert.AreEqual(totalEntries, ExternalToolActivity.GetWindowStats(ActivityWindow.Today).TotalCalls);
+        }
+
+        private JObject ReadHistory() => JObject.Parse(File.ReadAllText(_historyPath));
+
+        private JObject TodayBucket(JObject history, string workspace = WorkspaceKey) =>
+            (JObject)((JArray)history["workspaces"][workspace]["days"])
+                .Single(d => (string)d["date"] == _now.ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture));
+
+        [Test]
+        public void PersistedHistory_SurvivesAuditLogDeletionAndRotation()
+        {
+            WriteLines(_rotatedAuditPath,
+                BuildAuditLine(_now.AddDays(-40), "c", "manage_asset", "list", "ok", 100));
+            WriteLines(_auditPath,
+                BuildAuditLine(_now.AddDays(-3), "c", "manage_scene", "get", "error", 50, error: "x"),
+                BuildAuditLine(_now.AddMinutes(-5), "c", "read_console", "get_count", "ok", 25));
+
+            Assert.AreEqual(3, ExternalToolActivity.GetWindowStats(ActivityWindow.Days90).TotalCalls);
+            Assert.IsTrue(File.Exists(_historyPath), "McpActivityHistory.json should be written on first ingest");
+            Assert.AreEqual(ExternalToolActivity.HistoryFilePath, _historyPath);
+
+            // 模拟 Library/ 删除 + 审计日志轮转丢失
+            File.Delete(_rotatedAuditPath);
+            File.Delete(_auditPath);
+            Configure();
+
+            var days90 = ExternalToolActivity.GetWindowStats(ActivityWindow.Days90);
+            Assert.AreEqual(3, days90.TotalCalls);
+            Assert.AreEqual(2, days90.SucceededCalls);
+            Assert.AreEqual(1, days90.FailedCalls);
+            Assert.AreEqual(175L, days90.TotalDurationMs);
+            Assert.AreEqual(1, ExternalToolActivity.GetWindowStats(ActivityWindow.Today).TotalCalls);
+            Assert.AreEqual(2, ExternalToolActivity.GetWindowStats(ActivityWindow.Days7).TotalCalls);
+            Assert.AreEqual(0, ExternalToolActivity.Snapshot().Count, "Recent-record list still comes from the audit log only");
+
+            // 新审计日志在删除后从头写起：只追加新条目
+            WriteLines(_auditPath, BuildAuditLine(_now.AddMinutes(-1), "c", "manage_scene", "save", "ok", 10));
+            ExternalToolActivity.ReloadFromAuditLog();
+            Assert.AreEqual(4, ExternalToolActivity.GetWindowStats(ActivityWindow.Days90).TotalCalls);
+            Assert.AreEqual(2, ExternalToolActivity.GetWindowStats(ActivityWindow.Today).TotalCalls);
+        }
+
+        [Test]
+        public void PersistedHistory_ReloadsAreIdempotent_NoDoubleCounting()
+        {
+            WriteLines(_auditPath,
+                BuildAuditLine(_now.AddMinutes(-30), "c", "read_console", "get_count", "ok", 10),
+                BuildAuditLine(_now.AddMinutes(-20), "c", "read_console", "get_count", "ok", 10),
+                // 同一时间戳的两条合法调用：水位线计数保证两条都计、且不重复计
+                BuildAuditLine(_now.AddMinutes(-10), "c", "manage_scene", "get", "ok", 10),
+                BuildAuditLine(_now.AddMinutes(-10), "c", "manage_scene", "get", "ok", 10));
+
+            Assert.AreEqual(4, ExternalToolActivity.GetWindowStats(ActivityWindow.Today).TotalCalls);
+            var firstWrite = File.ReadAllText(_historyPath);
+
+            for (var i = 0; i < 3; i++)
+            {
+                ExternalToolActivity.ReloadFromAuditLog();
+                Configure();
+                Assert.AreEqual(4, ExternalToolActivity.GetWindowStats(ActivityWindow.Today).TotalCalls);
+            }
+
+            Assert.AreEqual(firstWrite, File.ReadAllText(_historyPath), "No new audit entries -> history file must not change");
+            Assert.AreEqual(4, (int)TodayBucket(ReadHistory())["calls"]);
+
+            File.AppendAllText(_auditPath, BuildAuditLine(_now.AddMinutes(-10), "c", "manage_scene", "get", "ok", 10) + Environment.NewLine);
+            ExternalToolActivity.ReloadFromAuditLog();
+            Assert.AreEqual(5, ExternalToolActivity.GetWindowStats(ActivityWindow.Today).TotalCalls);
+            Assert.AreEqual(3, ExternalToolActivity.GetWindowStats(ActivityWindow.Today).TopToolCalls);
+        }
+
+        [Test]
+        public void PersistedHistory_MergesConcurrentWritesFromOtherEditors()
+        {
+            WriteLines(_auditPath,
+                BuildAuditLine(_now.AddMinutes(-30), "c", "read_console", "get_count", "ok", 10),
+                BuildAuditLine(_now.AddMinutes(-20), "c", "manage_scene", "get", "ok", 20));
+            Assert.AreEqual(2, ExternalToolActivity.GetWindowStats(ActivityWindow.Today).TotalCalls);
+
+            // 另一个 Editor 写入：别的工程新增一个工作区，且本工程今日桶被并发追加 5 次调用
+            var history = ReadHistory();
+            history["workspaces"]["e:/projects/other"] = new JObject
+            {
+                ["watermarkUtcTicks"] = _now.ToUniversalTime().Ticks,
+                ["watermarkCount"] = 1,
+                ["days"] = new JArray(new JObject
+                {
+                    ["date"] = _now.ToString("yyyy-MM-dd", System.Globalization.CultureInfo.InvariantCulture),
+                    ["calls"] = 7, ["succeeded"] = 7, ["failed"] = 0, ["durationMs"] = 70.0,
+                    ["tools"] = new JObject { ["other_tool"] = 7 },
+                }),
+            };
+            var today = TodayBucket(history);
+            today["calls"] = (int)today["calls"] + 5;
+            today["succeeded"] = (int)today["succeeded"] + 5;
+            today["tools"]["read_console"] = (int)today["tools"]["read_console"] + 5;
+            File.WriteAllText(_historyPath, history.ToString(Formatting.Indented));
+
+            File.AppendAllText(_auditPath, BuildAuditLine(_now.AddMinutes(-1), "c", "manage_scene", "save", "error", 30, error: "e") + Environment.NewLine);
+            ExternalToolActivity.ReloadFromAuditLog();
+
+            var stats = ExternalToolActivity.GetWindowStats(ActivityWindow.Today);
+            Assert.AreEqual(8, stats.TotalCalls, "2 own + 5 concurrent + 1 new");
+            Assert.AreEqual(1, stats.FailedCalls);
+            Assert.AreEqual("read_console", stats.TopToolName);
+            Assert.AreEqual(6, stats.TopToolCalls);
+
+            var merged = ReadHistory();
+            Assert.AreEqual(8, (int)TodayBucket(merged)["calls"]);
+            Assert.AreEqual(7, (int)TodayBucket(merged, "e:/projects/other")["calls"], "Other workspace must be preserved");
+        }
+
+        [Test]
+        public void PersistedHistory_CorruptFile_IsBackedUpWithTimestamp_AndRebuiltFromAuditLog()
+        {
+            const string garbage = "{ not json";
+            File.WriteAllText(_historyPath, garbage);
+            WriteLines(_auditPath, BuildAuditLine(_now.AddMinutes(-5), "c", "read_console", "get_count", "ok", 25));
+
+            Assert.AreEqual(1, ExternalToolActivity.GetWindowStats(ActivityWindow.Today).TotalCalls);
+            Assert.IsFalse(ExternalToolActivity.PersistenceDegraded);
+            StringAssert.Contains("corrupt", ExternalToolActivity.PersistenceWarning);
+
+            var backups = Directory.GetFiles(_tempDir, "McpActivityHistory.corrupt.*.json");
+            Assert.AreEqual(1, backups.Length);
+            Assert.AreEqual(garbage, File.ReadAllText(backups[0]));
+            Assert.AreEqual(1, (int)TodayBucket(ReadHistory())["calls"]);
+        }
+
+        [Test]
+        public void PersistedHistory_HigherVersionFile_IsNeverOverwritten()
+        {
+            const string newer = "{\"version\": 42, \"workspaces\": {}}";
+            File.WriteAllText(_historyPath, newer);
+            WriteLines(_auditPath, BuildAuditLine(_now.AddMinutes(-5), "c", "read_console", "get_count", "ok", 25));
+
+            Assert.AreEqual(1, ExternalToolActivity.GetWindowStats(ActivityWindow.Today).TotalCalls);
+            ExternalToolActivity.ReloadFromAuditLog();
+            Assert.AreEqual(1, ExternalToolActivity.GetWindowStats(ActivityWindow.Today).TotalCalls, "In-memory fallback must stay idempotent");
+
+            Assert.IsTrue(ExternalToolActivity.PersistenceDegraded);
+            Assert.IsFalse(string.IsNullOrEmpty(ExternalToolActivity.PersistenceWarning));
+            Assert.AreEqual(newer, File.ReadAllText(_historyPath));
+            Assert.AreEqual(0, Directory.GetFiles(_tempDir, "McpActivityHistory.corrupt.*").Length);
+        }
+
+        [Test]
+        public void PersistedHistory_LockTimeout_DegradesWithoutTouchingFile_ThenCatchesUp()
+        {
+            WriteLines(_auditPath, BuildAuditLine(_now.AddMinutes(-30), "c", "read_console", "get_count", "ok", 10));
+            Assert.AreEqual(1, ExternalToolActivity.GetWindowStats(ActivityWindow.Today).TotalCalls);
+            var before = File.ReadAllText(_historyPath);
+
+            File.AppendAllText(_auditPath, BuildAuditLine(_now.AddMinutes(-20), "c", "read_console", "get_count", "ok", 10) + Environment.NewLine);
+            AgentCore.Editor.LLM.DurableJsonFile.LockTimeoutMs = 50;
+            using (new FileStream(_historyPath + ".lock", FileMode.OpenOrCreate, FileAccess.ReadWrite, FileShare.None))
+            {
+                ExternalToolActivity.ReloadFromAuditLog();
+                Assert.IsTrue(ExternalToolActivity.PersistenceDegraded);
+                Assert.AreEqual(2, ExternalToolActivity.GetWindowStats(ActivityWindow.Today).TotalCalls);
+                Assert.AreEqual(before, File.ReadAllText(_historyPath));
+            }
+
+            ExternalToolActivity.ReloadFromAuditLog();
+            Assert.IsFalse(ExternalToolActivity.PersistenceDegraded);
+            Assert.AreEqual(2, ExternalToolActivity.GetWindowStats(ActivityWindow.Today).TotalCalls);
+            Assert.AreEqual(2, (int)TodayBucket(ReadHistory())["calls"]);
+        }
+
+        [Test]
+        public void ConfigureForTesting_WithoutHistoryPath_StaysInMemoryOnly()
+        {
+            ExternalToolActivity.ConfigureForTesting(() => new[] { _auditPath }, () => _now);
+            WriteLines(_auditPath, BuildAuditLine(_now.AddMinutes(-5), "c", "read_console", "get_count", "ok", 25));
+
+            Assert.IsNull(ExternalToolActivity.HistoryFilePath);
+            ExternalToolActivity.ReloadFromAuditLog();
+            ExternalToolActivity.ReloadFromAuditLog();
+            Assert.AreEqual(1, ExternalToolActivity.GetWindowStats(ActivityWindow.Today).TotalCalls);
+            Assert.IsFalse(File.Exists(_historyPath));
+            Assert.IsFalse(ExternalToolActivity.PersistenceDegraded);
         }
     }
 }

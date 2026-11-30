@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using AgentCore.Editor.Config;
 using AgentCore.Editor.Core;
@@ -431,6 +431,7 @@ namespace AgentCore.Editor.UI
 
                 // 6.8 Phase 6.0.4: 创建上下文使用情况面板并插入到 input-area 之前（在文件变更面板之后）
                 _contextUsagePanel = new ContextUsagePanel();
+                _contextUsagePanel.CompactRequested += OnCompactContextRequested;
                 // 加载 ContextUsagePanel 的样式表
                 var contextPanelUss = AssetDatabase.LoadAssetAtPath<StyleSheet>(
                     "Packages/com.agentcore.unity/Editor/UI/Components/ContextUsagePanel.uss");
@@ -461,12 +462,25 @@ namespace AgentCore.Editor.UI
             InitializeAgentLoop();
         }
 
+        private void OnEnable()
+        {
+            if (_contextUsagePanel != null)
+            {
+                _contextUsagePanel.CompactRequested -= OnCompactContextRequested;
+                _contextUsagePanel.CompactRequested += OnCompactContextRequested;
+            }
+        }
+
         /// <summary>
         /// 窗口禁用（Domain Reload 前 / 关闭前）：保存输入草稿，释放窗口创建的 HideAndDontSave 纹理。
         /// 消息气泡的纹理由各自的 DetachFromPanelEvent 释放。
         /// </summary>
         private void OnDisable()
         {
+            if (_contextUsagePanel != null)
+            {
+                _contextUsagePanel.CompactRequested -= OnCompactContextRequested;
+            }
             SaveInputDraftAndReleaseTextures();
         }
 
@@ -476,6 +490,11 @@ namespace AgentCore.Editor.UI
         /// </summary>
         private void OnDestroy()
         {
+            if (_contextUsagePanel != null)
+            {
+                _contextUsagePanel.CompactRequested -= OnCompactContextRequested;
+            }
+
             ToolConfirmationHost.Unregister(RequestEmbeddedToolConfirmationAsync);
             ReleasePendingAttachTexture();
             // 窗口真正关闭（非 Domain Reload）：待发送图随窗口一起丢弃，下次打开不再恢复
@@ -571,6 +590,7 @@ namespace AgentCore.Editor.UI
                 // 初始化（#10：异步加载 Bootstrap 上下文，重量级项目扫描移出主线程）。
                 // 加载期间窗口可交互，但发送等操作由 _agentLoop.IsInitialized 拦截（见 OnSendClicked）。
                 UpdateStatusLabel(AgentCore.Editor.L10n.Loc.Tr("chat.status.initializing", "初始化中…"), false);
+                UpdateCompactButtonState();
                 AsyncHelper.RunAsync(
                     async () =>
                     {
@@ -619,6 +639,9 @@ namespace AgentCore.Editor.UI
 
                 // 清除"初始化中"状态
                 UpdateStatusLabel(AgentCore.Editor.L10n.Loc.Tr("chat.status.idle", "就绪"), false);
+
+                // v1.24.0: 同步上下文预算与一键压缩按钮状态
+                UpdateContextUsagePanel();
             }
             catch (Exception ex)
             {

@@ -1,4 +1,8 @@
+using System;
 using AgentCore.Editor.Core;
+using AgentCore.Editor.Core.Compression;
+using AgentCore.Editor.L10n;
+using AgentCore.Editor.LLM;
 using UnityEngine;
 using UnityEngine.UIElements;
 using AgentCore.Editor.Utils;
@@ -7,6 +11,8 @@ namespace AgentCore.Editor.UI
 {
     public partial class ChatWindow
     {
+        private bool _manualCompacting;
+
         #region 事件处理
 
         /// <summary>
@@ -250,12 +256,18 @@ namespace AgentCore.Editor.UI
 
         /// <summary>
         /// 更新上下文使用情况面板。
-        /// Phase 6.0.4: 从 AgentLoop 获取最新的上下文预算信息并更新 UI。
+        /// Phase 6.0.4 / v1.24.0: 从 AgentLoop 获取最新的上下文预算信息并同步一键压缩按钮状态。
         /// </summary>
         private void UpdateContextUsagePanel()
         {
-            if (_contextUsagePanel == null || _agentLoop == null)
+            if (_contextUsagePanel == null)
                 return;
+
+            if (_agentLoop == null)
+            {
+                UpdateCompactButtonState();
+                return;
+            }
 
             using var _ucp = AgentCore.Editor.Utils.AgentCoreProfilerMarkers.UIUpdateContextPanel.Auto();
 
@@ -263,10 +275,140 @@ namespace AgentCore.Editor.UI
             {
                 var budget = _agentLoop.GetContextBudget();
                 _contextUsagePanel.UpdateDisplay(budget);
+                UpdateCompactButtonState();
             }
             catch (System.Exception ex)
             {
                 AgentCoreLog.Warning($"[AgentCore.UI] Failed to update context usage panel: {ex.Message}");
+            }
+        }
+
+        private void UpdateCompactButtonState()
+        {
+            if (_contextUsagePanel == null)
+                return;
+
+            var isCompressing = _manualCompacting || (_agentLoop != null && _agentLoop.CurrentState == AgentState.Compressing);
+            var canCompact = !isCompressing && _agentLoop != null && _agentLoop.CanCompactConversation;
+
+            string disabledTooltip = null;
+            if (!canCompact && !isCompressing)
+            {
+                if (_agentLoop == null || !_agentLoop.IsInitialized)
+                {
+                    disabledTooltip = Loc.Tr("contextUsage.compact.disabledNotInitialized", "Agent 正在初始化，请稍候。");
+                }
+                else if (_agentLoop.IsRunActive || _agentLoop.CurrentState != AgentState.Idle)
+                {
+                    disabledTooltip = Loc.Tr("contextUsage.compact.disabledBusy", "请等待当前回复完成后再压缩上下文。");
+                }
+                else
+                {
+                    disabledTooltip = Loc.Tr("contextUsage.compact.disabledNotEnough", "当前历史消息较少，暂无需压缩。");
+                }
+            }
+
+            _contextUsagePanel.SetCompactState(canCompact, isCompressing, disabledTooltip);
+        }
+
+        /// <summary>
+        /// v1.24.0: 一键压缩上下文（来自 ContextUsagePanel 按钮或 /compact 斜杠命令）。
+        /// </summary>
+        private async void OnCompactContextRequested()
+        {
+            if (_manualCompacting || _contextUsagePanel == null)
+                return;
+
+            if (_agentLoop == null || !_agentLoop.IsInitialized)
+            {
+                _contextUsagePanel.ShowCompactFeedback(
+                    Loc.Tr("contextUsage.compact.resultSkippedNotInitialized", "Agent 尚未初始化完成。"),
+                    isError: true);
+                UpdateCompactButtonState();
+                return;
+            }
+
+            if (_agentLoop.IsRunActive || _agentLoop.CurrentState != AgentState.Idle)
+            {
+                _contextUsagePanel.ShowCompactFeedback(
+                    Loc.Tr("contextUsage.compact.resultSkippedBusy", "Agent 正在运行中，暂时无法压缩。"),
+                    isError: true);
+                UpdateCompactButtonState();
+                return;
+            }
+
+            _manualCompacting = true;
+            _contextUsagePanel.ShowCompactFeedback(null);
+            _contextUsagePanel.SetCompactState(canCompact: false, isCompressing: true);
+
+            try
+            {
+                var loop = _agentLoop;
+                var result = await loop.CompactConversationAsync();
+                if (this == null || !ReferenceEquals(loop, _agentLoop) || _contextUsagePanel == null)
+                    return;
+
+                var feedback = FormatCompactFeedback(result, out var isError);
+                _contextUsagePanel.ShowCompactFeedback(feedback, isError);
+            }
+            catch (OperationCanceledException)
+            {
+                if (this != null && _contextUsagePanel != null)
+                {
+                    _contextUsagePanel.ShowCompactFeedback(
+                        Loc.Tr("contextUsage.compact.resultCancelled", "已取消上下文压缩。"),
+                        isError: true);
+                }
+            }
+            catch (Exception ex)
+            {
+                AgentCoreLog.Warning($"[AgentCore.UI] Manual context compaction failed: {ex.Message}");
+                if (this != null && _contextUsagePanel != null)
+                {
+                    _contextUsagePanel.ShowCompactFeedback(
+                        Loc.Tr("contextUsage.compact.resultFailed", "上下文压缩失败：{0}", ex.Message),
+                        isError: true);
+                }
+            }
+            finally
+            {
+                _manualCompacting = false;
+                if (this != null)
+                {
+                    UpdateContextUsagePanel();
+                }
+            }
+        }
+
+        internal static string FormatCompactFeedback(ConversationCompressionResult result, out bool isError)
+        {
+            if (result != null && result.Compressed)
+            {
+                isError = false;
+                return Loc.Tr(
+                    "contextUsage.compact.resultSuccess",
+                    "已压缩 {0} 条消息：{1} -> {2}（节省 {3}）",
+                    result.RemovedMessageCount,
+                    UsageLedger.FormatTokens(result.PreviousTotalTokens),
+                    UsageLedger.FormatTokens(result.NewTotalTokens),
+                    UsageLedger.FormatTokens(result.TokensSaved));
+            }
+
+            isError = true;
+            var status = result?.Status ?? ConversationCompressionStatus.Error;
+            switch (status)
+            {
+                case ConversationCompressionStatus.NotEnoughMessages:
+                    return Loc.Tr("contextUsage.compact.resultSkippedNotEnough", "历史消息不足，暂无可压缩的较早对话。");
+                case ConversationCompressionStatus.Busy:
+                    return Loc.Tr("contextUsage.compact.resultSkippedBusy", "Agent 正在运行中，暂时无法压缩。");
+                case ConversationCompressionStatus.NotInitialized:
+                    return Loc.Tr("contextUsage.compact.resultSkippedNotInitialized", "Agent 尚未初始化完成。");
+                case ConversationCompressionStatus.Cancelled:
+                    return Loc.Tr("contextUsage.compact.resultCancelled", "已取消上下文压缩。");
+                default:
+                    var reason = string.IsNullOrWhiteSpace(result?.Reason) ? "unknown error" : result.Reason;
+                    return Loc.Tr("contextUsage.compact.resultFailed", "上下文压缩失败：{0}", reason);
             }
         }
 

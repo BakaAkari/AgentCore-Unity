@@ -7,6 +7,7 @@ using System.Threading.Tasks;
 using AgentCore.Editor.Config;
 using AgentCore.Editor.Core.Compression;
 using AgentCore.Editor.LLM;
+using AgentCore.Editor.Session;
 using AgentCore.Editor.Tools;
 using UnityEngine;
 using AgentCore.Editor.Utils;
@@ -15,6 +16,97 @@ namespace AgentCore.Editor.Core
 {
     public partial class AgentLoop
     {
+        /// <summary>
+        /// 当前是否允许触发一次手动上下文压缩（需已初始化、处于 Idle 且存在可压缩的旧消息）。
+        /// </summary>
+        public bool CanCompactConversation =>
+            _isInitialized
+            && !_disposed
+            && !IsRunActive
+            && CurrentState == AgentState.Idle
+            && _conversationCompressor != null
+            && _conversationCompressor.CanCompress(_messages);
+
+        /// <summary>
+        /// 手动执行一次上下文压缩（供 ContextUsagePanel 一键压缩按钮与 <c>/compact</c> 命令调用）。
+        /// <para>
+        /// 登记独立 <see cref="ActiveRun"/> 防止与对话或重复点击并发重叠，并支持通过 <see cref="Cancel"/> 取消。
+        /// 成功后标记会话脏状态并触发自动保存，同时在 <c>finally</c> 中通过 <see cref="EndRun"/> 恢复 Idle 状态。
+        /// </para>
+        /// </summary>
+        public async Task<ConversationCompressionResult> CompactConversationAsync(CancellationToken ct = default)
+        {
+            if (!_isInitialized || _disposed || _conversationCompressor == null)
+            {
+                return ConversationCompressionResult.NotCompressed(
+                    ConversationCompressionStatus.NotInitialized,
+                    "AgentLoop is not initialized.");
+            }
+
+            if (IsRunActive || CurrentState != AgentState.Idle)
+            {
+                return ConversationCompressionResult.NotCompressed(
+                    ConversationCompressionStatus.Busy,
+                    $"Agent is busy ({CurrentState}).",
+                    TokenCounter.EstimateConversationTokens(_messages));
+            }
+
+            if (!_conversationCompressor.CanCompress(_messages))
+            {
+                return ConversationCompressionResult.NotCompressed(
+                    ConversationCompressionStatus.NotEnoughMessages,
+                    "Not enough older messages to compress (recent messages are preserved).",
+                    TokenCounter.EstimateConversationTokens(_messages));
+            }
+
+            var run = BeginRun("compact");
+            using var linkedCts = CancellationTokenSource.CreateLinkedTokenSource(ct, run.Token);
+
+            try
+            {
+                SetState(AgentState.Compressing);
+                var result = await _conversationCompressor.ForceCompressAsync(_messages, linkedCts.Token);
+
+                if (result.Compressed && IsCurrentRun(run.Token))
+                {
+                    SessionManager.Instance.MarkDirty();
+                    try
+                    {
+                        SessionManager.Instance.AutoSave(
+                            new List<ChatMessage>(_messages),
+                            new List<ConversationTurn>(_conversationTurns),
+                            _compressionMetrics);
+                    }
+                    catch (Exception saveEx)
+                    {
+                        AgentCoreLog.Warning($"[AgentCore] Auto-save after manual compaction failed: {saveEx.Message}");
+                    }
+                }
+
+                return result;
+            }
+            catch (OperationCanceledException)
+            {
+                AgentCoreLog.Info("[AgentCore] Manual conversation compaction was cancelled.");
+                return ConversationCompressionResult.NotCompressed(
+                    ConversationCompressionStatus.Cancelled,
+                    "Context compression was cancelled.",
+                    TokenCounter.EstimateConversationTokens(_messages));
+            }
+            catch (Exception ex)
+            {
+                AgentCoreLog.Warning($"[AgentCore] Manual conversation compaction failed: {ex.Message}");
+                return ConversationCompressionResult.NotCompressed(
+                    ConversationCompressionStatus.Error,
+                    ex.Message,
+                    TokenCounter.EstimateConversationTokens(_messages));
+            }
+            finally
+            {
+                EndRun(run);
+            }
+        }
+
         /// <summary>
         /// 调用 LLM 流式接口并返回完整的 assistant 消息。
         /// <para>
